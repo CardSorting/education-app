@@ -1,0 +1,1241 @@
+
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { EducationState, EducationArtifact, EducationSection, EducationModule, EducationStyleId } from '../types';
+import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
+import { generateMagazinePDF } from '../lib/pdf-service';
+import { useMedia } from '../hooks/use-media';
+import { 
+  EDUCATION_STYLES, 
+  SINGLE_SECTION_SCHEMA, 
+  SUBSECTION_ANALYSIS_SCHEMA,
+  getSectionExpansionPrompt, 
+  getSubsectionAnalysisPrompt,
+  getEducationStyleById 
+} from '../prompts/education';
+import { Button } from './ui/Button';
+import { LessonRenderer } from './education/LessonRenderer';
+import { 
+  FileText, Image as ImageIcon, LayoutTemplate, ArrowRight, ArrowLeft, 
+  CheckCircle2, Sparkles, Download, X, Upload, Palette, Library, 
+  Lock, RefreshCw, ChevronRight, GraduationCap, Layers, Plus, Trash2, GripVertical, Beaker,
+  BookOpen, Info
+} from 'lucide-react';
+
+const STEPS = [
+  { id: 1, title: 'Curriculum', icon: FileText, desc: 'Scope' },
+  { id: 2, title: 'Pedagogy', icon: Palette, desc: 'Method' },
+  { id: 3, title: 'Materials', icon: ImageIcon, desc: 'Assets' },
+  { id: 4, title: 'Publisher', icon: LayoutTemplate, desc: 'Build' },
+];
+
+export const EducationGenerator: React.FC = () => {
+  const [step, setStep] = useState(1);
+  const [state, setState] = useState<EducationState>({
+    transcript: '',
+    images: [],
+    selectedStyleId: 'textbook',
+    isGeneratingPlan: false,
+    layout: null,
+    error: null,
+  });
+  
+  // Step 1 Form State
+  interface ChapterSubsection {
+    title: string;
+    content: string;
+  }
+  
+  interface ChapterData {
+    title: string;
+    subsections: ChapterSubsection[];
+  }
+
+  const [formData, setFormData] = useState({
+    title: '',
+    subject: 'History',
+    audience: 'University Undergrad',
+    difficulty: 'Intermediate',
+    chapters: [
+      { title: 'Table of Contents', subsections: [{ title: 'Content', content: '' }] },
+      { title: 'Foundations & Theory', subsections: [{ title: 'Content', content: '' }] },
+      { title: 'Practical Applications', subsections: [{ title: 'Content', content: '' }] },
+      { title: 'Glossary', subsections: [{ title: 'Content', content: '' }] },
+      { title: 'Index', subsections: [{ title: 'Content', content: '' }] }
+    ] as ChapterData[]
+  });
+
+  const [isExporting, setIsExporting] = useState(false);
+  
+  // Interactive Generation State
+  const [activeModuleIndex, setActiveModuleIndex] = useState(0);
+  const [activeSectionIndex, setActiveSectionIndex] = useState(0);
+  const [isGeneratingSection, setIsGeneratingSection] = useState(false);
+  
+  // To prevent double-firing in strict mode
+  const processingRef = useRef<string | null>(null);
+  // Track if we're currently updating state to prevent effect loops
+  const isUpdatingStateRef = useRef(false);
+  // Track the last generated section key to prevent re-generation
+  const lastGeneratedSectionRef = useRef<string | null>(null);
+  // Refs to track current state values without causing dependency issues
+  const stateRef = useRef(state);
+  
+  // Keep stateRef in sync with state
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  const { media, fileInputRef, handleFileChange, removeMedia, triggerUpload } = useMedia(true);
+
+  useEffect(() => {
+    setState(prev => ({ ...prev, images: media }));
+  }, [media]);
+
+  const handleNextStep = () => {
+    // Build structured transcript from individual chapter subsections
+    const chaptersText = formData.chapters.map((chapter, chIdx) => {
+      const subsectionsText = chapter.subsections
+        .map((sub, subIdx) => {
+          if (!sub.content.trim()) return null;
+          return `  ${subIdx + 1}. ${sub.title || 'Untitled Subsection'}:\n${sub.content}`;
+        })
+        .filter(Boolean)
+        .join('\n\n');
+      
+      return `Chapter ${chIdx + 1}: ${chapter.title || 'Untitled Chapter'}\n${subsectionsText || '  (No content provided)'}`;
+    }).join('\n\n');
+
+    const structuredTranscript = `
+      Course Title: ${formData.title}
+      Subject Domain: ${formData.subject}
+      Target Audience: ${formData.audience}
+      Difficulty Level: ${formData.difficulty}
+      
+      === SOURCE MATERIAL BY CHAPTER ===
+      ${chaptersText || "No specific source text provided. Generate content based on the chapter titles."}
+      === END SOURCE MATERIAL ===
+    `;
+    setState(prev => ({ ...prev, transcript: structuredTranscript }));
+    setStep(prev => prev + 1);
+  };
+
+  const addChapter = () => {
+    setFormData(prev => ({ 
+      ...prev, 
+      chapters: [...prev.chapters, { title: '', subsections: [{ title: 'Content', content: '' }] }] 
+    }));
+  };
+
+  const updateChapterTitle = (index: number, value: string) => {
+    setFormData(prev => {
+      const newChapters = [...prev.chapters];
+      newChapters[index] = { ...newChapters[index], title: value };
+      return { ...prev, chapters: newChapters };
+    });
+  };
+
+  const removeChapter = (index: number) => {
+    if (formData.chapters.length <= 1) return;
+    setFormData(prev => ({
+      ...prev,
+      chapters: prev.chapters.filter((_, i) => i !== index)
+    }));
+  };
+
+  const addSubsection = (chapterIndex: number) => {
+    setFormData(prev => {
+      const newChapters = [...prev.chapters];
+      newChapters[chapterIndex] = {
+        ...newChapters[chapterIndex],
+        subsections: [...newChapters[chapterIndex].subsections, { title: '', content: '' }]
+      };
+      return { ...prev, chapters: newChapters };
+    });
+  };
+
+  const updateSubsection = (chapterIndex: number, subsectionIndex: number, field: 'title' | 'content', value: string) => {
+    setFormData(prev => {
+      const newChapters = [...prev.chapters];
+      const newSubsections = [...newChapters[chapterIndex].subsections];
+      newSubsections[subsectionIndex] = { ...newSubsections[subsectionIndex], [field]: value };
+      newChapters[chapterIndex] = { ...newChapters[chapterIndex], subsections: newSubsections };
+      return { ...prev, chapters: newChapters };
+    });
+  };
+
+  const removeSubsection = (chapterIndex: number, subsectionIndex: number) => {
+    setFormData(prev => {
+      const newChapters = [...prev.chapters];
+      if (newChapters[chapterIndex].subsections.length <= 1) return prev; // Keep at least one
+      newChapters[chapterIndex] = {
+        ...newChapters[chapterIndex],
+        subsections: newChapters[chapterIndex].subsections.filter((_, i) => i !== subsectionIndex)
+      };
+      return { ...prev, chapters: newChapters };
+    });
+  };
+
+  // Function to analyze and create subsections for a chapter
+  const analyzeChapterSubsections = async (moduleTitle: string, sourceMaterial: string): Promise<Array<{title: string, learning_goal: string, content_summary: string}>> => {
+    if (!sourceMaterial || sourceMaterial.trim().length < 500) {
+      // If source material is too short, just create a single section
+      return [{
+        title: "Content",
+        learning_goal: "Key concepts",
+        content_summary: "Main content for this chapter"
+      }];
+    }
+
+    try {
+      const systemPrompt = getSubsectionAnalysisPrompt(state.selectedStyleId, moduleTitle, sourceMaterial);
+      
+      const analysis = await generateStructuredLayout<{subsections: Array<{title: string, learning_goal: string, content_summary: string, estimated_length: string}>}>(
+        `Analyze the source material for Chapter: "${moduleTitle}" and identify logical subsections.
+        
+        Source Material:
+        ${sourceMaterial}
+        
+        Break this chapter into 3-6 logical subsections. Each subsection should:
+        - Have a clear, descriptive title (e.g., "Introduction to X", "Historical Context", "Practical Applications")
+        - Cover a distinct topic or concept that can be taught independently
+        - Have a specific learning goal
+        - Include a content_summary that describes what specific content/topics this subsection should cover
+        - Be sized appropriately: 'short' (1-2 pages), 'medium' (2-4 pages), or 'long' (4+ pages)
+        
+        Consider natural breaks in the content: topic shifts, concept boundaries, chronological divisions, or thematic groupings.`,
+        [],
+        systemPrompt,
+        SUBSECTION_ANALYSIS_SCHEMA,
+        "SUBSECTION ANALYSIS"
+      );
+
+      if (analysis.subsections && analysis.subsections.length > 0) {
+        console.log(`[analyzeChapterSubsections] Identified ${analysis.subsections.length} subsections for "${moduleTitle}":`, 
+          analysis.subsections.map(s => s.title).join(', '));
+        return analysis.subsections.map(sub => ({
+          title: sub.title,
+          learning_goal: sub.learning_goal,
+          content_summary: sub.content_summary
+        }));
+      }
+    } catch (error) {
+      console.error('[analyzeChapterSubsections] Error analyzing subsections:', error);
+    }
+
+    // Fallback: single section
+    return [{
+      title: "Content",
+      learning_goal: "Key concepts",
+      content_summary: "Main content for this chapter"
+    }];
+  };
+
+  // STEP 1: BLUEPRINT (USING USER-PROVIDED SUBSECTIONS)
+  const handleGenerateBlueprint = async () => {
+    setState(prev => ({ ...prev, isGeneratingPlan: true }));
+    
+    try {
+      // Use the user-provided subsections directly
+      const modules: EducationModule[] = formData.chapters.map((chapter, index) => {
+        // Create sections from the user's subsection entries
+        const sections = chapter.subsections.map((subsection, sIdx) => ({
+          section_number: sIdx + 1,
+          title: subsection.title || `Section ${sIdx + 1}`,
+          learning_goal: "Key concepts", // Can be enhanced later
+          content_blocks: [],
+          activities: [],
+          isGeneratingImage: false,
+          // Store the user-provided content for focused generation
+          content_summary: subsection.content.trim() || undefined
+        }));
+
+        // If no subsections provided, create a default one
+        if (sections.length === 0) {
+          sections.push({
+            section_number: 1,
+            title: "Content",
+            learning_goal: "Key concepts",
+            content_blocks: [],
+            activities: [],
+            isGeneratingImage: false,
+            content_summary: undefined
+          });
+        }
+
+        return {
+          module_number: index + 1,
+          title: chapter.title || `Chapter ${index + 1}`,
+          description: "",
+          sections
+        };
+      });
+      
+      // Check if any content was provided
+      const hasContent = formData.chapters.some(ch => 
+        ch.subsections.some(sub => sub.content.trim().length > 0)
+      );
+    
+    const manualArtifact: EducationArtifact = {
+      metadata: {
+        title: formData.title,
+        subject: formData.subject,
+        target_audience: formData.audience,
+        difficulty_level: formData.difficulty
+      },
+        course_overview: hasContent ? "Derived from user-provided source material." : "User defined curriculum.",
+        modules
+      };
+
+      setState(prev => ({ 
+        ...prev, 
+        layout: manualArtifact, 
+        isGeneratingPlan: false 
+      }));
+      
+      setStep(4);
+      setActiveModuleIndex(0);
+      setActiveSectionIndex(0);
+    } catch (error) {
+      console.error('[handleGenerateBlueprint] Error:', error);
+      setState(prev => ({...prev, error: "Failed to analyze subsections. Using default structure.", isGeneratingPlan: false}));
+      
+      // Fallback to simple structure
+    const manualArtifact: EducationArtifact = {
+      metadata: {
+        title: formData.title,
+        subject: formData.subject,
+        target_audience: formData.audience,
+        difficulty_level: formData.difficulty
+      },
+        course_overview: "User defined curriculum.",
+        modules: formData.chapters.map((chapter, index) => ({
+        module_number: index + 1,
+          title: chapter.title || `Chapter ${index + 1}`,
+        description: "",
+          sections: chapter.subsections.length > 0
+            ? chapter.subsections.map((sub, sIdx) => ({
+                section_number: sIdx + 1,
+                title: sub.title || `Section ${sIdx + 1}`,
+                learning_goal: "Key concepts",
+                content_blocks: [],
+                activities: [],
+                isGeneratingImage: false,
+                content_summary: sub.content.trim() || undefined
+              }))
+            : [{
+            section_number: 1,
+                title: "Content",
+            learning_goal: "Key concepts",
+            content_blocks: [],
+            activities: [],
+            isGeneratingImage: false
+              }]
+      }))
+    };
+
+    setState(prev => ({ 
+      ...prev, 
+      layout: manualArtifact, 
+      isGeneratingPlan: false 
+    }));
+    
+    setStep(4);
+    setActiveModuleIndex(0);
+    setActiveSectionIndex(0);
+    }
+  };
+
+  // STEP 2: BUILD SECTION
+  const handleGenerateSection = useCallback(async (mIdx: number, sIdx: number) => {
+    // Access current state via ref to avoid dependency issues
+    const currentLayout = stateRef.current.layout;
+    const currentTranscript = stateRef.current.transcript;
+    const currentStyleId = stateRef.current.selectedStyleId;
+    
+    if (!currentLayout) {
+      console.error('[handleGenerateSection] No layout available');
+      return;
+    }
+    
+    // Double-check we're not already processing this section
+    const sectionKey = `${mIdx}-${sIdx}`;
+    if (processingRef.current === sectionKey) {
+      console.log('[handleGenerateSection] Already processing', sectionKey);
+      return; // Already processing
+    }
+    
+    // Check if we've already generated this section
+    if (lastGeneratedSectionRef.current === sectionKey) {
+      const module = currentLayout.modules[mIdx];
+      const section = module?.sections[sIdx];
+      if (section?.content_blocks && section.content_blocks.length > 0) {
+        console.log('[handleGenerateSection] Already generated', sectionKey);
+        return; // Already has content
+      }
+    }
+    
+    console.log('[handleGenerateSection] Starting generation', sectionKey);
+    setIsGeneratingSection(true);
+    processingRef.current = sectionKey;
+    isUpdatingStateRef.current = true;
+    const module = currentLayout.modules[mIdx];
+    const section = module.sections[sIdx];
+
+    try {
+      // Build focused context for this specific subsection
+      const sectionContext = section.content_summary 
+        ? `This subsection should focus on: ${section.content_summary}`
+        : '';
+      
+      // Use the subsection's specific content if available, otherwise use full transcript
+      const sourceMaterialForSection = section.content_summary 
+        ? section.content_summary 
+        : currentTranscript;
+      
+      const courseContext = `
+        Course: ${currentLayout.metadata.title}
+        Subject: ${currentLayout.metadata.subject}
+        Audience: ${currentLayout.metadata.target_audience}
+        Chapter: ${module.title}
+        Section: ${section.title}
+        ${sectionContext}
+        
+        SOURCE MATERIAL FOR THIS SECTION:
+        ${sourceMaterialForSection}
+      `;
+
+      const systemPrompt = getSectionExpansionPrompt(currentStyleId, courseContext);
+
+      // 1. Generate Content - focused on this specific subsection, formatted completely for one page
+      const generationPrompt = section.content_summary
+        ? `Transform the content for Section: "${section.title}" in Chapter: "${module.title}".
+        FOCUS: This section should cover: ${section.content_summary}
+        IMPORTANT: 
+        - Transform ONLY the relevant portion of the Source Material that relates to this subsection.
+        - Format the COMPLETE content for this subsection - do not truncate or leave content out.
+        - Transform into structured 'theory' and 'example' blocks that will fit on a single page.
+        - Do NOT output the raw source material text verbatim.
+        - Do NOT include content that belongs to other subsections.
+        - Format the text completely and comprehensively using Markdown.
+        - Ensure all key concepts, examples, and explanations are included and properly formatted.
+        - The page height will adjust automatically, so format the full content completely.`
+        : `Transform the content for Chapter: "${module.title}", Section: "${section.title}". 
+        IMPORTANT: 
+        - Transform the Source Material into structured 'theory' and 'example' blocks.
+        - Format the COMPLETE content for this subsection - ensure nothing is left out.
+        - Do NOT output the raw source material text verbatim.
+        - Format the text completely and comprehensively using Markdown.
+        - Ensure all content is properly formatted and will render completely on the page.
+        - The page height will adjust automatically, so include all relevant content.`;
+
+      // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
+      const content = await generateStructuredLayout<any>(
+        generationPrompt,
+        [],
+        systemPrompt,
+        SINGLE_SECTION_SCHEMA,
+        "SECTION CONTENT"
+      );
+
+      // Validate content to ensure no duplicates
+      if (!content.content_blocks || !Array.isArray(content.content_blocks)) {
+        throw new Error('Invalid content_blocks from AI');
+      }
+      
+      // Deduplicate content blocks by content string (in case AI returns duplicates)
+      const seenContents = new Set<string>();
+      const uniqueContentBlocks = content.content_blocks.filter((block: any) => {
+        const contentKey = `${block.block_type}-${block.content?.substring(0, 100)}`;
+        if (seenContents.has(contentKey)) {
+          console.warn('[handleGenerateSection] Duplicate block detected and removed:', contentKey);
+          return false;
+        }
+        seenContents.add(contentKey);
+        return true;
+      });
+      
+      console.log(`[handleGenerateSection] Generated ${uniqueContentBlocks.length} unique blocks (${content.content_blocks.length} total)`);
+
+      const totalChars = uniqueContentBlocks.reduce((sum: number, block: any) => 
+        sum + (block.content?.length || 0), 0
+      );
+      
+      console.log(`[handleGenerateSection] Content size: ${totalChars.toLocaleString()} chars, ${uniqueContentBlocks.length} blocks - formatting as single complete page`);
+
+      // 2. Generate Diagram Prompt
+      const style = getEducationStyleById(currentStyleId);
+      const visualPrompt = `Academic diagram: ${content.visual_prompt}. 
+      Caption: ${content.figure_caption}.
+      Style: Clean, professional, textbook illustration, white background. High resolution.
+      Subject: ${currentLayout.metadata.subject}.`;
+
+      // 3. Update state with content - each subsection is one complete page
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        
+        // Each subsection generates one complete page with all content
+        newSections[sIdx] = {
+          section_number: section.section_number,
+          title: section.title,
+          learning_goal: section.learning_goal,
+          content_blocks: uniqueContentBlocks, // All content blocks for complete page
+          activities: [...(content.activities || [])],
+          layout_description: content.visual_prompt,
+          figure_caption: content.figure_caption,
+          generatedImageUrl: undefined,
+          isGeneratingImage: true
+        };
+        
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+
+      // Mark as generated BEFORE releasing the lock
+      lastGeneratedSectionRef.current = sectionKey;
+
+      // Release the main loading state so user can read text
+      setIsGeneratingSection(false);
+      isUpdatingStateRef.current = false;
+
+      // 4. Trigger Async Visual Generation (Background)
+      generateSectionVisual(mIdx, sIdx, visualPrompt, style.imagePromptModifier);
+
+    } catch (err) {
+       console.error('[handleGenerateSection] Error:', err);
+       setState(prev => ({...prev, error: "Section generation failed"}));
+       setIsGeneratingSection(false);
+       processingRef.current = null; // Reset lock on failure
+       lastGeneratedSectionRef.current = null; // Reset on failure
+       isUpdatingStateRef.current = false;
+    }
+  }, []); // Empty deps - we access state via functional setState
+
+  // Auto-Generate Content Hook - placed after handleGenerateSection definition
+  useEffect(() => {
+    // Skip if we're currently updating state (prevents loops)
+    if (isUpdatingStateRef.current) {
+      return;
+    }
+    
+    if (step === 4 && state.layout && !isGeneratingSection) {
+      const activeModule = state.layout.modules[activeModuleIndex];
+      const activeSection = activeModule?.sections[activeSectionIndex];
+      const sectionKey = `${activeModuleIndex}-${activeSectionIndex}`;
+
+      // Check if section is empty and we haven't processed it recently
+      const hasContent = activeSection?.content_blocks && activeSection.content_blocks.length > 0;
+      
+      // If already generated, mark as processed
+      if (hasContent && lastGeneratedSectionRef.current === sectionKey) {
+        processingRef.current = null;
+        return;
+      }
+      
+      // Only generate if: no content, not currently processing, and not already generated
+      if (activeSection && !hasContent && 
+          processingRef.current !== sectionKey && 
+          lastGeneratedSectionRef.current !== sectionKey) {
+        console.log('[useEffect] Triggering generation for', sectionKey);
+        handleGenerateSection(activeModuleIndex, activeSectionIndex);
+      }
+    }
+  }, [step, activeModuleIndex, activeSectionIndex, isGeneratingSection, handleGenerateSection]);
+  
+  // Reset generation tracking when section changes
+  useEffect(() => {
+    const sectionKey = `${activeModuleIndex}-${activeSectionIndex}`;
+    // Only reset if we're moving to a different section
+    if (lastGeneratedSectionRef.current && lastGeneratedSectionRef.current !== sectionKey) {
+      // Don't reset processingRef here - let it be cleared naturally
+    }
+  }, [activeModuleIndex, activeSectionIndex]);
+
+  const generateSectionVisual = async (mIdx: number, sIdx: number, prompt: string, styleModifier: string) => {
+    try {
+      // Use 4:3 for academic diagrams (landscape-ish or rectangular)
+      const assetUrl = await generateVisualAsset(prompt, styleModifier, '4:3');
+      
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        
+        newSections[sIdx] = {
+          ...newSections[sIdx],
+          generatedImageUrl: assetUrl,
+          isGeneratingImage: false
+        };
+        
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+    } catch (error) {
+      console.error(error);
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        newSections[sIdx] = { ...newSections[sIdx], isGeneratingImage: false };
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+    }
+  };
+
+  const handleApproveAndNext = () => {
+    if (!state.layout) return;
+    const currentModule = state.layout.modules[activeModuleIndex];
+    
+    if (activeSectionIndex < currentModule.sections.length - 1) {
+      setActiveSectionIndex(prev => prev + 1);
+    } else if (activeModuleIndex < state.layout.modules.length - 1) {
+      setActiveModuleIndex(prev => prev + 1);
+      setActiveSectionIndex(0);
+    }
+  };
+
+  const handleExportPDF = async () => {
+    if (!state.layout) return;
+    setIsExporting(true);
+    
+    let exportContainer: HTMLElement | null = null;
+    let root: any = null;
+    
+    try {
+      // Create a temporary hidden container to render all sections for export
+      exportContainer = document.createElement('div');
+      exportContainer.style.position = 'fixed';
+      exportContainer.style.left = '-9999px';
+      exportContainer.style.top = '0';
+      exportContainer.style.width = '800px';
+      exportContainer.style.zIndex = '-9999';
+      exportContainer.className = 'pdf-export-container';
+      document.body.appendChild(exportContainer);
+
+      // Collect all sections with content from all modules
+      const allSections: Array<{ module: typeof state.layout.modules[0], section: typeof state.layout.modules[0]['sections'][0] }> = [];
+      
+      state.layout.modules.forEach((module) => {
+        module.sections.forEach((section) => {
+          // Only include sections that have content
+          if (section.content_blocks && section.content_blocks.length > 0) {
+            allSections.push({ module, section });
+          }
+        });
+      });
+
+      console.log(`[PDF Export] Found ${allSections.length} section(s) with content to export`);
+
+      if (allSections.length === 0) {
+        throw new Error('No sections with content found to export. Please generate some content first.');
+      }
+
+      // Render all sections temporarily using React
+      // Dynamically import ReactDOM since it's loaded via importmap
+      const ReactDOM = await import('react-dom/client');
+      root = ReactDOM.createRoot(exportContainer);
+      root.render(
+        React.createElement(React.Fragment, null,
+          ...allSections.map(({ module, section }, idx) => 
+            React.createElement(LessonRenderer, {
+              key: `export-${idx}`,
+              section: section,
+              moduleTitle: module.title,
+              isLoading: false,
+              isPdfExport: true
+            })
+          )
+        )
+      );
+
+      // Wait for React to render and images to load
+      await new Promise(resolve => setTimeout(resolve, 1000));
+
+      // Now find all the rendered pages
+      const pages = exportContainer.querySelectorAll('.education-page');
+      console.log(`[PDF Export] Found ${pages.length} page element(s) in export container`);
+
+      if (pages.length === 0) {
+        throw new Error('No pages rendered. Please try again.');
+      }
+
+      if (pages.length !== allSections.length) {
+        console.warn(`[PDF Export] Warning: Expected ${allSections.length} pages but found ${pages.length}`);
+      }
+
+      await generateMagazinePDF({ 
+        title: state.layout.metadata.title, 
+        elements: pages 
+      });
+
+    } catch (error) {
+      console.error('PDF Generation failed', error);
+      alert('Failed to generate PDF: ' + (error instanceof Error ? error.message : 'Unknown error'));
+    } finally {
+      // Clean up
+      if (root) {
+        try {
+          root.unmount();
+        } catch (e) {
+          console.warn('Error unmounting React root:', e);
+        }
+      }
+      if (exportContainer && exportContainer.parentNode) {
+        try {
+          document.body.removeChild(exportContainer);
+        } catch (e) {
+          console.warn('Error removing export container:', e);
+        }
+      }
+      setIsExporting(false);
+    }
+  };
+
+  // --- RENDERERS ---
+
+  const renderStep1 = () => (
+    <div className="bg-white rounded-xl shadow-lg border border-blue-100 animate-in fade-in slide-in-from-right-4 duration-300 overflow-hidden flex flex-col md:flex-row min-h-[600px]">
+      
+      {/* LEFT PANE: Metadata */}
+      <div className="flex-1 p-8 md:p-10 border-b md:border-b-0 md:border-r border-blue-100 flex flex-col">
+        <div className="mb-8">
+           <div className="w-12 h-12 bg-blue-600 rounded-lg flex items-center justify-center mb-4 shadow-md">
+              <Library className="w-6 h-6 text-white" />
+           </div>
+           <h2 className="text-3xl font-serif font-bold text-gray-900">Academic Producer</h2>
+           <p className="text-gray-500 mt-2 text-sm leading-relaxed max-w-md">
+             Design a comprehensive curriculum. Enter source material for each chapter subsection individually to preserve key text.
+           </p>
+        </div>
+        
+        <div className="space-y-6 flex-1">
+           <div className="group">
+             <label className="block text-xs font-bold text-blue-400 mb-1.5 uppercase tracking-widest font-serif">Course Title</label>
+             <input 
+               className="w-full p-4 bg-blue-50/50 border border-blue-100 rounded-lg focus:ring-2 focus:ring-blue-200 focus:bg-white transition-all font-serif text-xl placeholder:text-blue-200 outline-none text-gray-900"
+               placeholder="Introduction to Astrophysics"
+               value={formData.title}
+               onChange={(e) => setFormData(prev => ({ ...prev, title: e.target.value }))}
+             />
+           </div>
+           <div className="grid grid-cols-2 gap-4">
+             <div>
+                <label className="block text-xs font-bold text-blue-400 mb-1.5 uppercase tracking-widest font-serif">Subject Domain</label>
+                <input 
+                  className="w-full p-3 bg-white border border-blue-100 rounded-lg focus:ring-2 focus:ring-blue-200 outline-none font-sans text-sm h-[52px]"
+                  placeholder="e.g. Physics, History, Code"
+                  value={formData.subject}
+                  onChange={(e) => setFormData(prev => ({ ...prev, subject: e.target.value }))}
+                />
+             </div>
+             <div>
+                <label className="block text-xs font-bold text-blue-400 mb-1.5 uppercase tracking-widest font-serif">Level</label>
+                <select 
+                  className="w-full p-3 bg-white border border-blue-100 rounded-lg focus:ring-2 focus:ring-blue-200 outline-none font-sans text-sm h-[52px]"
+                  value={formData.difficulty}
+                  onChange={(e) => setFormData(prev => ({ ...prev, difficulty: e.target.value }))}
+                >
+                  <option value="Beginner">Beginner (101)</option>
+                  <option value="Intermediate">Intermediate (Undergrad)</option>
+                  <option value="Advanced">Advanced (Masters/PhD)</option>
+                  <option value="Professional">Professional Development</option>
+                  <option value="K-12">K-12 Education</option>
+                </select>
+             </div>
+           </div>
+           
+        </div>
+
+        <div className="mt-8 pt-6 border-t border-blue-100">
+           <Button onClick={handleNextStep} disabled={!formData.title.trim()} className="w-full bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow-lg">
+              Generate Syllabus <ArrowRight className="w-4 h-4 ml-2" />
+           </Button>
+        </div>
+      </div>
+
+      {/* RIGHT PANE: Chapters with Subsections */}
+      <div className="w-full md:w-[600px] bg-slate-50 p-8 flex flex-col border-l border-blue-100">
+         <div className="flex justify-between items-end mb-6">
+           <div>
+              <h3 className="font-bold text-blue-900 font-serif uppercase tracking-wider text-sm">Chapters & Subsections</h3>
+              <p className="text-xs text-gray-400 mt-1">Enter content for each subsection</p>
+           </div>
+           <span className="bg-white border border-blue-200 px-3 py-1 rounded-full text-[10px] font-bold text-blue-600 font-mono">
+              {formData.chapters.length} CHAPS
+           </span>
+         </div>
+         
+         {/* Print Production Guidelines - Visual Instructions */}
+         <div className="mb-4 bg-gradient-to-br from-blue-50 to-indigo-50 border-2 border-blue-200 rounded-xl p-4 shadow-sm">
+           <div className="flex items-start gap-3 mb-3">
+             <div className="bg-blue-600 p-2 rounded-lg shadow-sm">
+               <Info className="w-5 h-5 text-white" />
+             </div>
+             <div className="flex-1">
+               <h4 className="font-bold text-blue-900 text-sm mb-1 uppercase tracking-wide">Print Production Guidelines</h4>
+               <p className="text-xs text-blue-700 mb-3">Follow these recommendations for optimal printed output</p>
+               
+               <div className="grid grid-cols-3 gap-3 mb-3">
+                 {/* Optimal Range */}
+                 <div className="bg-white rounded-lg p-3 border-2 border-green-300 shadow-sm">
+                   <div className="flex items-center gap-2 mb-2">
+                     <div className="w-2 h-2 rounded-full bg-green-500"></div>
+                     <span className="text-[10px] font-bold text-green-700 uppercase">Optimal</span>
+                   </div>
+                   <div className="text-lg font-bold text-green-800 mb-1">2-4</div>
+                   <div className="text-[10px] text-green-600">subsections</div>
+                   <div className="text-[9px] text-gray-500 mt-1">8-12 pages</div>
+                 </div>
+
+                 {/* Acceptable Range */}
+                 <div className="bg-white rounded-lg p-3 border-2 border-blue-300 shadow-sm">
+                   <div className="flex items-center gap-2 mb-2">
+                     <div className="w-2 h-2 rounded-full bg-blue-500"></div>
+                     <span className="text-[10px] font-bold text-blue-700 uppercase">Acceptable</span>
+                   </div>
+                   <div className="text-lg font-bold text-blue-800 mb-1">4-6</div>
+                   <div className="text-[10px] text-blue-600">subsections</div>
+                   <div className="text-[9px] text-gray-500 mt-1">12-18 pages</div>
+                 </div>
+
+                 {/* Maximum Range */}
+                 <div className="bg-white rounded-lg p-3 border-2 border-amber-300 shadow-sm">
+                   <div className="flex items-center gap-2 mb-2">
+                     <div className="w-2 h-2 rounded-full bg-amber-500"></div>
+                     <span className="text-[10px] font-bold text-amber-700 uppercase">Maximum</span>
+                   </div>
+                   <div className="text-lg font-bold text-amber-800 mb-1">6+</div>
+                   <div className="text-[10px] text-amber-600">subsections</div>
+                   <div className="text-[9px] text-gray-500 mt-1">18+ pages</div>
+                 </div>
+               </div>
+
+               {/* Content Limits */}
+               <div className="bg-white rounded-lg p-3 border border-blue-200">
+                 <div className="flex items-center gap-2 mb-2">
+                   <div className="w-1 h-4 bg-blue-500 rounded"></div>
+                   <span className="text-[10px] font-bold text-blue-800 uppercase">Content Formatting</span>
+                 </div>
+                 <div className="space-y-1.5 text-[11px] text-blue-700">
+                   <div className="flex items-start gap-2">
+                     <span className="text-blue-500">•</span>
+                     <span>Each subsection generates <strong>one complete page</strong></span>
+                   </div>
+                   <div className="flex items-start gap-2">
+                     <span className="text-blue-500">•</span>
+                     <span>AI formats the <strong>full content</strong> for complete rendering</span>
+                   </div>
+                   <div className="flex items-start gap-2">
+                     <span className="text-blue-500">•</span>
+                     <span>Page height adjusts automatically to fit all content</span>
+                   </div>
+                   <div className="text-[10px] text-gray-500 mt-2 pt-2 border-t border-blue-100">
+                     💡 All subsection content is formatted completely on a single page
+                   </div>
+                 </div>
+               </div>
+             </div>
+           </div>
+         </div>
+         
+         <div className="flex-1 overflow-y-auto pr-2 -mr-2 space-y-4 custom-scrollbar">
+           {formData.chapters.map((chapter, chIdx) => (
+             <div key={chIdx} className="bg-white border border-blue-100 shadow-sm rounded-lg overflow-hidden group">
+               {/* Chapter Header */}
+               <div className="p-4 border-b border-blue-50 bg-blue-50/30 flex gap-3 items-center">
+               <div className="text-slate-300 cursor-grab active:cursor-grabbing hover:text-slate-500">
+                  <GripVertical className="w-4 h-4" />
+               </div>
+               <div className="flex-1">
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="text-[10px] font-mono text-blue-300 uppercase">Chapter {String(chIdx + 1).padStart(2, '0')}</div>
+                      {/* Status Indicator */}
+                      {(() => {
+                        const subCount = chapter.subsections.length;
+                        const pageCount = subCount; // Each subsection = 1 page
+                        let statusColor = 'text-green-600';
+                        let statusBg = 'bg-green-100';
+                        let statusText = 'Optimal';
+                        
+                        if (subCount >= 6) {
+                          statusColor = 'text-amber-600';
+                          statusBg = 'bg-amber-100';
+                          statusText = 'Maximum';
+                        } else if (subCount >= 4) {
+                          statusColor = 'text-blue-600';
+                          statusBg = 'bg-blue-100';
+                          statusText = 'Acceptable';
+                        }
+                        
+                        return (
+                          <div className={`${statusBg} ${statusColor} px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wide flex items-center gap-1`}>
+                            <div className={`w-1.5 h-1.5 rounded-full ${statusColor.replace('text-', 'bg-')}`}></div>
+                            {subCount} subsections • {pageCount} page{pageCount !== 1 ? 's' : ''}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  <input 
+                    className="w-full text-sm font-medium text-gray-900 bg-transparent border-none p-0 focus:ring-0 placeholder:text-slate-300"
+                    placeholder="Chapter Title..."
+                      value={chapter.title}
+                      onChange={(e) => updateChapterTitle(chIdx, e.target.value)}
+                  />
+               </div>
+               <button 
+                   onClick={() => removeChapter(chIdx)}
+                 className="text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all p-1 hover:bg-red-50 rounded"
+                   disabled={formData.chapters.length <= 1}
+               >
+                 <Trash2 className="w-4 h-4" />
+               </button>
+               </div>
+
+               {/* Subsections */}
+               <div className="p-4 space-y-3">
+                 {chapter.subsections.length > 6 && (
+                   <div className="mb-2 p-2 bg-amber-50 border border-amber-200 rounded text-[10px] text-amber-800">
+                     <strong>⚠️ Warning:</strong> This chapter has {chapter.subsections.length} subsections, which will generate {chapter.subsections.length} pages. 
+                     Consider consolidating subsections for better print layout (optimal: 2-4 subsections per chapter).
+                   </div>
+                 )}
+                 {chapter.subsections.map((subsection, subIdx) => {
+                   const charCount = subsection.content.length;
+                   
+                   return (
+                     <div key={subIdx} className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                       <div className="flex items-center gap-2 mb-2">
+                         <input
+                           type="text"
+                           className="flex-1 text-xs font-medium text-gray-700 bg-white border border-slate-200 rounded px-2 py-1.5 focus:ring-1 focus:ring-blue-300 focus:border-blue-300 outline-none"
+                           placeholder="Subsection title (e.g., Introduction, Theory, Examples)..."
+                           value={subsection.title}
+                           onChange={(e) => updateSubsection(chIdx, subIdx, 'title', e.target.value)}
+                         />
+                         {chapter.subsections.length > 1 && (
+                           <button
+                             onClick={() => removeSubsection(chIdx, subIdx)}
+                             className="text-slate-400 hover:text-red-500 p-1 rounded transition-colors"
+                             title="Remove subsection"
+                           >
+                             <X className="w-3 h-3" />
+                           </button>
+                         )}
+                       </div>
+                       <textarea
+                         className="w-full text-xs font-mono bg-white border border-slate-200 rounded px-2 py-1.5 focus:ring-1 focus:ring-blue-300 focus:border-blue-300 outline-none resize-y min-h-[80px] max-h-[200px] placeholder:text-slate-300"
+                         placeholder="Enter source material for this subsection (will be formatted as one complete page)..."
+                         value={subsection.content}
+                         onChange={(e) => updateSubsection(chIdx, subIdx, 'content', e.target.value)}
+                         rows={4}
+                       />
+                       <div className="mt-1 flex items-center justify-between">
+                         <div className="text-[10px] text-slate-400">
+                           {charCount.toLocaleString()} characters → 1 complete page
+                         </div>
+                         {charCount > 0 && (
+                           <span className="text-[10px] text-blue-600 font-medium">
+                             ✓ Full content will be formatted
+                           </span>
+                         )}
+                       </div>
+                     </div>
+                   );
+                 })}
+                 <button
+                   onClick={() => addSubsection(chIdx)}
+                   className="w-full py-2 border border-dashed border-blue-300 rounded text-blue-500 text-xs font-medium hover:bg-blue-50 transition-all flex items-center justify-center gap-1"
+                 >
+                   <Plus className="w-3 h-3" /> Add Subsection
+                 </button>
+               </div>
+             </div>
+           ))}
+         </div>
+         
+         <button 
+           onClick={addChapter}
+           className="mt-4 w-full py-3 border border-dashed border-blue-300 rounded-lg text-blue-500 font-bold text-xs uppercase hover:bg-blue-50 transition-all flex items-center justify-center gap-2"
+         >
+           <Plus className="w-4 h-4" /> Add Chapter
+         </button>
+      </div>
+    </div>
+  );
+
+  const renderStep2 = () => (
+    <div className="bg-white p-8 rounded-xl shadow-sm border border-blue-100 animate-in fade-in slide-in-from-right-4 duration-300">
+      <div className="flex items-center justify-between mb-8">
+        <div>
+           <h2 className="text-2xl font-serif font-bold text-gray-900">Pedagogical Method</h2>
+           <p className="text-gray-500 mt-1">Select the teaching style best suited for this subject.</p>
+        </div>
+        <Palette className="w-8 h-8 text-blue-500" />
+      </div>
+
+      <div className="grid md:grid-cols-2 gap-4">
+        {Object.values(EDUCATION_STYLES).map((style) => (
+          <div 
+            key={style.id}
+            onClick={() => setState(prev => ({ ...prev, selectedStyleId: style.id as EducationStyleId }))}
+            className={`p-6 rounded-lg border-2 cursor-pointer transition-all hover:scale-[1.02] ${
+              state.selectedStyleId === style.id 
+                ? 'border-blue-500 bg-blue-50' 
+                : 'border-gray-200 hover:border-gray-300'
+            }`}
+          >
+            <div className={`w-full h-24 mb-4 rounded-md ${style.visualPreviewColor} opacity-20`} />
+            <h3 className="font-serif font-bold text-lg text-gray-900 mb-2">{style.name}</h3>
+            <p className="text-sm text-gray-600 leading-relaxed">{style.description}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex justify-between mt-8">
+         <Button variant="secondary" onClick={() => setStep(1)}>
+            <ArrowLeft className="w-4 h-4" /> Back
+         </Button>
+         <Button onClick={() => setStep(3)}>
+            Next: Materials <ArrowRight className="w-4 h-4" />
+         </Button>
+      </div>
+    </div>
+  );
+
+  const renderStep3 = () => (
+    <div className="bg-white p-8 rounded-xl shadow-sm border border-blue-100 animate-in fade-in slide-in-from-right-4 duration-300">
+      <div className="flex items-center justify-between mb-6">
+        <div>
+           <h2 className="text-2xl font-serif font-bold text-gray-900">Contextual Assets</h2>
+           <p className="text-gray-500 mt-1">Optional: Upload diagrams, primary sources, or reference photos.</p>
+        </div>
+        <div className="text-right">
+          <Button variant="outline" onClick={triggerUpload}>
+            <Upload className="w-4 h-4" /> Upload
+          </Button>
+        </div>
+      </div>
+      
+      <input
+        type="file"
+        ref={fileInputRef}
+        className="hidden"
+        multiple
+        accept="image/*"
+        onChange={handleFileChange}
+      />
+
+      {state.images.length === 0 ? (
+        <div 
+          onClick={triggerUpload}
+          className="border-2 border-dashed border-gray-300 rounded-lg h-64 flex flex-col items-center justify-center text-gray-400 cursor-pointer hover:bg-gray-50 transition-colors"
+        >
+          <Sparkles className="w-12 h-12 mb-3 text-blue-500" />
+          <span className="font-medium text-gray-900">AI Context Generation</span>
+          <span className="text-sm mt-2 text-gray-500 max-w-sm text-center">
+            The AI will generate academic diagrams, historical recreations, or scientific illustrations based on the syllabus.
+          </span>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 max-h-[400px] overflow-y-auto pr-2">
+          {state.images.map((img, idx) => (
+            <div key={idx} className="relative group aspect-square rounded-lg overflow-hidden shadow-sm">
+              <img src={img.previewUrl} alt="upload" className="w-full h-full object-cover" />
+              <button
+                onClick={() => removeMedia(idx)}
+                className="absolute top-2 right-2 bg-white text-red-500 rounded-full p-1.5 opacity-0 group-hover:opacity-100 transition-opacity shadow-sm hover:bg-red-50"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="flex justify-between mt-8">
+         <Button variant="secondary" onClick={() => setStep(2)}>
+            <ArrowLeft className="w-4 h-4" /> Back
+         </Button>
+         <Button onClick={handleGenerateBlueprint} isLoading={state.isGeneratingPlan}>
+            <Layers className="w-4 h-4" /> Compile Course
+         </Button>
+      </div>
+    </div>
+  );
+
+  const renderStep4 = () => {
+    if (!state.layout) return null;
+    
+    const activeModule = state.layout.modules[activeModuleIndex];
+    const activeSection = activeModule?.sections[activeSectionIndex];
+    
+    return (
+      <div className="max-w-7xl mx-auto animate-in zoom-in-95 duration-500 h-[calc(100vh-140px)] flex gap-6">
+          
+          {/* SIDEBAR NAVIGATION */}
+          <div className="w-80 shrink-0 bg-white rounded-xl shadow-lg border border-gray-100 flex flex-col overflow-hidden">
+             <div className="p-4 border-b border-gray-100 bg-blue-50">
+                <h3 className="font-serif font-bold text-gray-900">{state.layout.metadata.title}</h3>
+                <p className="text-xs text-blue-700 mt-1 uppercase tracking-wider">{state.layout.metadata.difficulty_level}</p>
+             </div>
+             
+             <div className="flex-1 overflow-y-auto p-2 space-y-4">
+               {state.layout.modules.map((mod, mIdx) => (
+                 <div key={mIdx}>
+                    <div className="px-3 py-2 text-xs font-bold text-blue-600 uppercase tracking-widest sticky top-0 bg-white z-10 flex items-center justify-between">
+                       <span>Chapter {mod.module_number}</span>
+                       <GraduationCap className="w-3 h-3 opacity-50" />
+                    </div>
+                    <div className="space-y-1">
+                      {mod.sections.map((section, sIdx) => {
+                        const isActive = mIdx === activeModuleIndex && sIdx === activeSectionIndex;
+                        const hasContent = section.content_blocks?.length > 0;
+                        
+                        return (
+                          <button
+                            key={sIdx}
+                            onClick={() => { setActiveModuleIndex(mIdx); setActiveSectionIndex(sIdx); }}
+                            className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-all flex items-center justify-between group ${
+                              isActive 
+                                ? 'bg-blue-600 text-white shadow-md' 
+                                : 'hover:bg-gray-100 text-gray-600'
+                            }`}
+                          >
+                            <span className="truncate font-serif">{section.title}</span>
+                            {hasContent ? (
+                              <CheckCircle2 className={`w-3 h-3 ${isActive ? 'text-blue-200' : 'text-green-500'}`} />
+                            ) : (
+                              <div className={`w-2 h-2 rounded-full ${isActive ? 'bg-blue-400' : 'bg-gray-200'}`} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                 </div>
+               ))}
+             </div>
+
+             <div className="p-4 border-t border-gray-100 bg-gray-50 flex flex-col gap-2">
+                <Button 
+                    onClick={handleExportPDF} 
+                    disabled={isExporting}
+                    isLoading={isExporting}
+                    className="w-full text-xs h-9 bg-gray-900"
+                >
+                    <Download className="w-3 h-3" /> Export PDF
+                </Button>
+                <Button 
+                    variant="outline"
+                    onClick={() => setStep(1)} 
+                    className="w-full text-xs h-9"
+                >
+                    Back to Blueprint
+                </Button>
+             </div>
+          </div>
+
+          {/* MAIN CONTENT AREA */}
+          <div className="flex-1 flex flex-col gap-4 h-full">
+             
+             {/* Toolbar */}
+             <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2">
+                   <span className="bg-blue-100 text-blue-800 px-2 py-1 rounded text-xs font-bold uppercase">
+                      Chapter {activeModule.module_number}
+                   </span>
+                   <span className="text-gray-400 text-sm">/</span>
+                   <span className="font-bold text-gray-900 text-sm font-serif">{activeSection.title}</span>
+                </div>
+
+                <div className="flex gap-2">
+                  {isGeneratingSection && (
+                    <div className="flex items-center gap-2 text-blue-600 text-sm font-bold bg-blue-50 px-4 py-2 rounded-lg animate-pulse">
+                       <RefreshCw className="w-4 h-4 animate-spin" />
+                       Formatting Content...
+                    </div>
+                  )}
+
+                  {!isGeneratingSection && (
+                    <>
+                      <Button 
+                        variant="secondary"
+                        onClick={() => handleGenerateSection(activeModuleIndex, activeSectionIndex)}
+                        className="h-9 text-xs"
+                      >
+                        <RefreshCw className="w-3 h-3" /> Regenerate
+                      </Button>
+                      <Button 
+                        onClick={handleApproveAndNext}
+                        className="bg-green-600 hover:bg-green-700 h-9 text-xs"
+                      >
+                        Next Chapter <ChevronRight className="w-3 h-3" />
+                      </Button>
+                    </>
+                  )}
+                </div>
+             </div>
+
+             {/* Viewport */}
+             <div className="flex-1 overflow-y-auto bg-gray-100 rounded-xl p-8 border border-gray-200 flex justify-center">
+                 {activeSection ? (
+                    <div className="transition-all">
+                        <LessonRenderer 
+                          key={`${activeModuleIndex}-${activeSectionIndex}`} 
+                          section={activeSection} 
+                          moduleTitle={activeModule.title}
+                          isLoading={isGeneratingSection}
+                        />
+                    </div>
+                 ) : (
+                    <div className="flex items-center justify-center text-gray-400">Select a section</div>
+                 )}
+             </div>
+
+          </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="max-w-full mx-auto px-6 h-full">
+      {step < 4 && (
+        <div className="max-w-6xl mx-auto mb-12">
+            <div className="flex justify-between items-center relative max-w-3xl mx-auto">
+                <div className="absolute top-1/2 left-0 right-0 h-0.5 bg-gray-100 -z-10" />
+                {STEPS.map((s) => {
+                    const isActive = step === s.id;
+                    const isCompleted = step > s.id;
+                    return (
+                        <div key={s.id} className="flex flex-col items-center bg-transparent group cursor-default">
+                            <div 
+                                className={`w-12 h-12 rounded-2xl flex items-center justify-center border-2 transition-all duration-500 shadow-sm ${
+                                    isActive ? 'bg-blue-600 border-blue-600 text-white scale-110 shadow-blue-200' : 
+                                    isCompleted ? 'bg-emerald-500 border-emerald-500 text-white' : 
+                                    'bg-white border-gray-200 text-gray-400'
+                                }`}
+                            >
+                                {isCompleted ? <CheckCircle2 className="w-6 h-6" /> : <s.icon className="w-5 h-5" />}
+                            </div>
+                            <span className={`mt-3 text-xs font-bold uppercase tracking-wider transition-colors ${isActive ? 'text-blue-900' : 'text-gray-400'}`}>
+                                {s.title}
+                            </span>
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+      )}
+
+      <div className={step === 4 ? "h-full" : "min-h-[600px] mb-20 max-w-6xl mx-auto"}>
+        {step === 1 && renderStep1()}
+        {step === 2 && renderStep2()}
+        {step === 3 && renderStep3()}
+        {step === 4 && renderStep4()}
+      </div>
+    </div>
+  );
+};
+
+
