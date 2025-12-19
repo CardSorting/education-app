@@ -815,8 +815,32 @@ export const EducationGenerator: React.FC = () => {
           })
         );
         
-        // Wait for React to render
-        await new Promise(resolve => setTimeout(resolve, 100));
+        // Wait for React to render and verify content appears
+        await new Promise(resolve => setTimeout(resolve, 500));
+        
+        // Force a reflow
+        void container.offsetHeight;
+        
+        // Verify content blocks are rendered
+        const contentBlocks = container.querySelectorAll('[data-block-type]');
+        const contentBlocksContainer = container.querySelector('[data-section="content-blocks"]');
+        const textContent = container.textContent || '';
+        
+        console.log(`[PDF Export] Section "${section.title}":`, {
+          contentBlocksCount: contentBlocks.length,
+          expectedBlocks: section.content_blocks?.length || 0,
+          hasContentContainer: !!contentBlocksContainer,
+          textLength: textContent.length,
+          hasImage: !!container.querySelector('img')
+        });
+        
+        if (contentBlocks.length === 0 && section.content_blocks && section.content_blocks.length > 0) {
+          console.error(`[PDF Export] Section "${section.title}" has no rendered content blocks!`, {
+            expected: section.content_blocks.length,
+            found: 0,
+            containerHTML: container.innerHTML.substring(0, 500)
+          });
+        }
       };
 
       await exportToPDFViaPrint(allSections, {
