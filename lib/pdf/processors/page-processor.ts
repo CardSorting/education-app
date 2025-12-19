@@ -33,23 +33,33 @@ export const processSinglePage = async (
   pageNum: number
 ): Promise<PageProcessResult> => {
   try {
+    PDFLoggerService.info(`Capturing section ${sectionIndex + 1}, page ${pageNum + 1}...`);
     const canvas = await captureElement(element);
+    PDFLoggerService.info(`Canvas captured: ${canvas.width}x${canvas.height}px`);
+    
     validateCanvas(canvas);
     
     const dimensions = CanvasProcessorService.canvasToDimensions(canvas);
+    PDFLoggerService.info(`Converting canvas to image...`);
     const imgData = CanvasProcessorService.canvasToImage(canvas);
     const imageSizeKB = CanvasProcessorService.getImageSizeKB(imgData);
+    PDFLoggerService.info(`Image created: ${imageSizeKB}KB`);
 
     if (!doc.isInitialized()) {
+      PDFLoggerService.info('Initializing PDF document...');
       doc.initialize();
     } else {
+      PDFLoggerService.info('Adding new page to PDF...');
       doc.addPage();
     }
 
+    PDFLoggerService.info(`Adding image to PDF (${dimensions.widthMm.toFixed(2)}x${dimensions.heightMm.toFixed(2)}mm)...`);
     doc.addImage(imgData, dimensions);
+    PDFLoggerService.info(`Page added successfully`);
 
     return { doc, imageSizeKB };
   } catch (error) {
+    PDFLoggerService.error(`Error processing page ${pageNum + 1} of section ${sectionIndex + 1}:`, error);
     throw new PDFGenerationError(
       `Failed to process page ${pageNum + 1} of section ${sectionIndex + 1}: ${error instanceof Error ? error.message : 'Unknown error'}`,
       error instanceof Error ? error : undefined
@@ -84,17 +94,22 @@ export const processContentSection = async (
 
   let fullCanvas: HTMLCanvasElement;
   try {
+    PDFLoggerService.info(`Capturing full section ${sectionIndex + 1}...`);
     fullCanvas = await captureElement(element);
+    PDFLoggerService.info(`Full canvas captured: ${fullCanvas.width}x${fullCanvas.height}px`);
     validateCanvas(fullCanvas);
   } catch (error) {
+    PDFLoggerService.error(`Failed to capture section ${sectionIndex + 1}:`, error);
     throw new PDFGenerationError(
       `Failed to capture section ${sectionIndex + 1}: ${error instanceof Error ? error.message : 'Unknown error'}`,
       error instanceof Error ? error : undefined
     );
   }
 
+  PDFLoggerService.info(`Splitting canvas into chunks...`);
   const chunkHeightScaled = calculateMaxChunkHeightScaled(maxPageHeight);
   const chunks = CanvasProcessorService.splitCanvasIntoChunks(fullCanvas, chunkHeightScaled);
+  PDFLoggerService.info(`Split into ${chunks.length} chunk(s)`);
 
   let totalImageSizeKB = 0;
   let pageCount = 0;
@@ -103,19 +118,24 @@ export const processContentSection = async (
     const chunk = chunks[i];
     PDFLoggerService.chunkCreated(sectionIndex + 1, i + 1, chunk.y, chunk.height);
 
+    PDFLoggerService.info(`Processing chunk ${i + 1}/${chunks.length}...`);
     const { widthPx, heightPx } = scaledCanvasToPixels(chunk.canvas.width, chunk.canvas.height);
     const dimensions = canvasToPrintableDimensions(widthPx, heightPx);
 
+    PDFLoggerService.info(`Converting chunk to image...`);
     const imgData = CanvasProcessorService.canvasToImage(chunk.canvas);
     const imageSizeKB = CanvasProcessorService.getImageSizeKB(imgData);
     totalImageSizeKB += imageSizeKB;
 
     if (!doc.isInitialized()) {
+      PDFLoggerService.info('Initializing PDF document...');
       doc.initialize();
     } else {
+      PDFLoggerService.info('Adding new page to PDF...');
       doc.addPage();
     }
 
+    PDFLoggerService.info(`Adding chunk image to PDF...`);
     doc.addImage(imgData, dimensions);
     pageCount++;
 

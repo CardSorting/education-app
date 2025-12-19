@@ -40,6 +40,7 @@ export const generatePDF = async (options: PDFExportOptions): Promise<void> => {
 
   try {
     // Validate inputs
+    PDFLoggerService.info('Starting PDF generation validation...');
     updateProgress(onProgress, {
       currentSection: 0,
       totalSections: elements.length,
@@ -50,7 +51,13 @@ export const generatePDF = async (options: PDFExportOptions): Promise<void> => {
       message: 'Validating export options...',
     });
 
-    validateExportOptions({ title, elements });
+    try {
+      validateExportOptions({ title, elements });
+      PDFLoggerService.info('Validation complete');
+    } catch (validationError) {
+      PDFLoggerService.error('Validation failed:', validationError);
+      throw validationError;
+    }
 
     // Log export start
     PDFLoggerService.exportStart(

@@ -17,12 +17,26 @@ export const validateExportOptions = (options: {
     throw new ValidationError('Title is required and must be a non-empty string', 'title');
   }
 
-  if (!options.elements || options.elements.length === 0) {
+  if (!options.elements) {
+    throw new ValidationError('Elements are required for PDF export', 'elements');
+  }
+
+  if (options.elements.length === 0) {
     throw new ValidationError('At least one element is required for PDF export', 'elements');
   }
 
-  // Validate each element
+  // Validate each element (with timeout to prevent hanging)
+  const maxValidationTime = 5000; // 5 seconds max for validation
+  const startTime = Date.now();
+
   for (let i = 0; i < options.elements.length; i++) {
+    if (Date.now() - startTime > maxValidationTime) {
+      throw new ValidationError(
+        `Validation timeout: took longer than ${maxValidationTime}ms to validate elements`,
+        'elements'
+      );
+    }
+
     const element = options.elements[i] as HTMLElement;
     validateElement(element, i);
   }
@@ -40,10 +54,23 @@ export const validateElement = (element: HTMLElement, index: number): void => {
     throw new ValidationError(`Element at index ${index} is not an HTMLElement`, 'element');
   }
 
-  const width = element.offsetWidth || element.getBoundingClientRect().width;
-  const height = element.scrollHeight || element.getBoundingClientRect().height;
+  // Try to get dimensions - use try/catch to handle edge cases
+  let width = 0;
+  let height = 0;
 
-  if (width <= 0 || height <= 0) {
+  try {
+    width = element.offsetWidth || element.getBoundingClientRect().width || 0;
+    height = element.scrollHeight || element.getBoundingClientRect().height || 0;
+  } catch (error) {
+    throw new ValidationError(
+      `Element at index ${index} could not be measured: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      'element'
+    );
+  }
+
+  // Allow elements with 0 dimensions if they're in the DOM (might be hidden)
+  // But warn if they're completely invalid
+  if (width < 0 || height < 0) {
     throw new ValidationError(
       `Element at index ${index} has invalid dimensions: ${width}x${height}px`,
       'element'

@@ -4,10 +4,11 @@ import { EducationState, EducationArtifact, EducationSection, EducationModule, E
 import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
 import { generateMagazinePDF } from '../lib/pdf-service';
 import { calculateOptimalContentWidth } from '../lib/pdf/page-splitter';
-import { PDF_CONFIG } from '../lib/pdf/constants';
+import { waitForContentReady } from '../lib/pdf/utils/rendering';
 import PDFLoggerService from '../lib/pdf/services/logger';
 import type { PDFExportProgress } from '../lib/pdf/types';
 import { useMedia } from '../hooks/use-media';
+import { useSectionQueue, type SectionGenerationTask } from '../hooks/use-section-queue';
 import { 
   EDUCATION_STYLES, 
   SINGLE_SECTION_SCHEMA, 
@@ -75,12 +76,6 @@ export const EducationGenerator: React.FC = () => {
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [isGeneratingSection, setIsGeneratingSection] = useState(false);
   
-  // To prevent double-firing in strict mode
-  const processingRef = useRef<string | null>(null);
-  // Track if we're currently updating state to prevent effect loops
-  const isUpdatingStateRef = useRef(false);
-  // Track the last generated section key to prevent re-generation
-  const lastGeneratedSectionRef = useRef<string | null>(null);
   // Refs to track current state values without causing dependency issues
   const stateRef = useRef(state);
   
@@ -94,6 +89,77 @@ export const EducationGenerator: React.FC = () => {
   useEffect(() => {
     setState(prev => ({ ...prev, images: media }));
   }, [media]);
+
+  // Queue system for section generation - prevents race conditions
+  const sectionQueue = useSectionQueue({
+    onContentGenerated: async (mIdx, sIdx, contentData) => {
+      // This is called after content generation completes
+      const { uniqueContentBlocks, activities, visual_prompt, figure_caption, visualPrompt, styleModifier } = contentData;
+      
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        const section = newSections[sIdx];
+        
+        newSections[sIdx] = {
+          section_number: section.section_number,
+          title: section.title,
+          learning_goal: section.learning_goal,
+          content_blocks: uniqueContentBlocks,
+          activities: [...(activities || [])],
+          layout_description: visual_prompt,
+          figure_caption: figure_caption,
+          generatedImageUrl: undefined,
+          isGeneratingImage: true
+        };
+        
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+
+      // Queue visual generation separately
+      if (visualPrompt && styleModifier) {
+        sectionQueue.queueVisualGeneration(mIdx, sIdx, visualPrompt, styleModifier);
+      }
+    },
+    onVisualGenerated: (mIdx, sIdx, imageUrl) => {
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        
+        newSections[sIdx] = {
+          ...newSections[sIdx],
+          generatedImageUrl: imageUrl,
+          isGeneratingImage: false
+        };
+        
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+    },
+    onError: (mIdx, sIdx, error) => {
+      console.error(`[SectionQueue] Error generating section ${mIdx}-${sIdx}:`, error);
+      setState(prev => ({...prev, error: `Section generation failed: ${error.message}`}));
+      
+      // Reset generating state on error
+      setState(prev => {
+        if (!prev.layout) return prev;
+        const newModules = [...prev.layout.modules];
+        const newSections = [...newModules[mIdx].sections];
+        newSections[sIdx] = { ...newSections[sIdx], isGeneratingImage: false };
+        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
+        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+      });
+    },
+    onGenerationStart: (mIdx, sIdx) => {
+      setIsGeneratingSection(true);
+    },
+    onGenerationComplete: (mIdx, sIdx) => {
+      setIsGeneratingSection(false);
+    }
+  });
 
   const handleNextStep = () => {
     // Build structured transcript from individual chapter subsections
@@ -349,244 +415,189 @@ export const EducationGenerator: React.FC = () => {
     }
   };
 
-  // STEP 2: BUILD SECTION
-  const handleGenerateSection = useCallback(async (mIdx: number, sIdx: number) => {
+  // STEP 2: BUILD SECTION - Task handler for queue
+  const sectionContentHandler = useCallback(async (task: SectionGenerationTask) => {
+    const { moduleIndex: mIdx, sectionIndex: sIdx } = task;
+    
     // Access current state via ref to avoid dependency issues
     const currentLayout = stateRef.current.layout;
     const currentTranscript = stateRef.current.transcript;
     const currentStyleId = stateRef.current.selectedStyleId;
     
     if (!currentLayout) {
-      console.error('[handleGenerateSection] No layout available');
-      return;
+      throw new Error('No layout available');
     }
     
-    // Double-check we're not already processing this section
-    const sectionKey = `${mIdx}-${sIdx}`;
-    if (processingRef.current === sectionKey) {
-      console.log('[handleGenerateSection] Already processing', sectionKey);
-      return; // Already processing
-    }
-    
-    // Check if we've already generated this section
-    if (lastGeneratedSectionRef.current === sectionKey) {
-      const module = currentLayout.modules[mIdx];
-      const section = module?.sections[sIdx];
-      if (section?.content_blocks && section.content_blocks.length > 0) {
-        console.log('[handleGenerateSection] Already generated', sectionKey);
-        return; // Already has content
-      }
-    }
-    
-    console.log('[handleGenerateSection] Starting generation', sectionKey);
-    setIsGeneratingSection(true);
-    processingRef.current = sectionKey;
-    isUpdatingStateRef.current = true;
     const module = currentLayout.modules[mIdx];
     const section = module.sections[sIdx];
-
-    try {
-      // Build focused context for this specific subsection
-      const sectionContext = section.content_summary 
-        ? `This subsection should focus on: ${section.content_summary}`
-        : '';
-      
-      // Use the subsection's specific content if available, otherwise use full transcript
-      const sourceMaterialForSection = section.content_summary 
-        ? section.content_summary 
-        : currentTranscript;
-      
-      const courseContext = `
-        Course: ${currentLayout.metadata.title}
-        Subject: ${currentLayout.metadata.subject}
-        Audience: ${currentLayout.metadata.target_audience}
-        Chapter: ${module.title}
-        Section: ${section.title}
-        ${sectionContext}
-        
-        SOURCE MATERIAL FOR THIS SECTION:
-        ${sourceMaterialForSection}
-      `;
-
-      const systemPrompt = getSectionExpansionPrompt(currentStyleId, courseContext);
-
-      // 1. Generate Content - focused on this specific subsection, formatted completely for one page
-      const generationPrompt = section.content_summary
-        ? `Transform the content for Section: "${section.title}" in Chapter: "${module.title}".
-        FOCUS: This section should cover: ${section.content_summary}
-        IMPORTANT: 
-        - Transform ONLY the relevant portion of the Source Material that relates to this subsection.
-        - Format the COMPLETE content for this subsection - do not truncate or leave content out.
-        - Transform into structured 'theory' and 'example' blocks that will fit on a single page.
-        - Do NOT output the raw source material text verbatim.
-        - Do NOT include content that belongs to other subsections.
-        - Format the text completely and comprehensively using Markdown.
-        - Ensure all key concepts, examples, and explanations are included and properly formatted.
-        - The page height will adjust automatically, so format the full content completely.`
-        : `Transform the content for Chapter: "${module.title}", Section: "${section.title}". 
-        IMPORTANT: 
-        - Transform the Source Material into structured 'theory' and 'example' blocks.
-        - Format the COMPLETE content for this subsection - ensure nothing is left out.
-        - Do NOT output the raw source material text verbatim.
-        - Format the text completely and comprehensively using Markdown.
-        - Ensure all content is properly formatted and will render completely on the page.
-        - The page height will adjust automatically, so include all relevant content.`;
-
-      // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
-      const content = await generateStructuredLayout<any>(
-        generationPrompt,
-        [],
-        systemPrompt,
-        SINGLE_SECTION_SCHEMA,
-        "SECTION CONTENT"
-      );
-
-      // Validate content to ensure no duplicates
-      if (!content.content_blocks || !Array.isArray(content.content_blocks)) {
-        throw new Error('Invalid content_blocks from AI');
-      }
-      
-      // Deduplicate content blocks by content string (in case AI returns duplicates)
-      const seenContents = new Set<string>();
-      const uniqueContentBlocks = content.content_blocks.filter((block: any) => {
-        const contentKey = `${block.block_type}-${block.content?.substring(0, 100)}`;
-        if (seenContents.has(contentKey)) {
-          console.warn('[handleGenerateSection] Duplicate block detected and removed:', contentKey);
-          return false;
-        }
-        seenContents.add(contentKey);
-        return true;
-      });
-      
-      console.log(`[handleGenerateSection] Generated ${uniqueContentBlocks.length} unique blocks (${content.content_blocks.length} total)`);
-
-      const totalChars = uniqueContentBlocks.reduce((sum: number, block: any) => 
-        sum + (block.content?.length || 0), 0
-      );
-      
-      console.log(`[handleGenerateSection] Content size: ${totalChars.toLocaleString()} chars, ${uniqueContentBlocks.length} blocks - formatting as single complete page`);
-
-      // 2. Generate Diagram Prompt
-      const style = getEducationStyleById(currentStyleId);
-      const visualPrompt = `Academic diagram: ${content.visual_prompt}. 
-      Caption: ${content.figure_caption}.
-      Style: Clean, professional, textbook illustration, white background. High resolution.
-      Subject: ${currentLayout.metadata.subject}.`;
-
-      // 3. Update state with content - each subsection is one complete page
-      setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
-        
-        // Each subsection generates one complete page with all content
-        newSections[sIdx] = {
-          section_number: section.section_number,
-          title: section.title,
-          learning_goal: section.learning_goal,
-          content_blocks: uniqueContentBlocks, // All content blocks for complete page
-          activities: [...(content.activities || [])],
-          layout_description: content.visual_prompt,
-          figure_caption: content.figure_caption,
-          generatedImageUrl: undefined,
-          isGeneratingImage: true
-        };
-        
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
-      });
-
-      // Mark as generated BEFORE releasing the lock
-      lastGeneratedSectionRef.current = sectionKey;
-
-      // Release the main loading state so user can read text
-      setIsGeneratingSection(false);
-      isUpdatingStateRef.current = false;
-
-      // 4. Trigger Async Visual Generation (Background)
-      generateSectionVisual(mIdx, sIdx, visualPrompt, style.imagePromptModifier);
-
-    } catch (err) {
-       console.error('[handleGenerateSection] Error:', err);
-       setState(prev => ({...prev, error: "Section generation failed"}));
-       setIsGeneratingSection(false);
-       processingRef.current = null; // Reset lock on failure
-       lastGeneratedSectionRef.current = null; // Reset on failure
-       isUpdatingStateRef.current = false;
+    
+    if (!section) {
+      throw new Error(`Section ${sIdx} not found in module ${mIdx}`);
     }
-  }, []); // Empty deps - we access state via functional setState
 
-  // Auto-Generate Content Hook - placed after handleGenerateSection definition
+    // Build focused context for this specific subsection
+    const sectionContext = section.content_summary 
+      ? `This subsection should focus on: ${section.content_summary}`
+      : '';
+    
+    // Use the subsection's specific content if available, otherwise use full transcript
+    const sourceMaterialForSection = section.content_summary 
+      ? section.content_summary 
+      : currentTranscript;
+    
+    const courseContext = `
+      Course: ${currentLayout.metadata.title}
+      Subject: ${currentLayout.metadata.subject}
+      Audience: ${currentLayout.metadata.target_audience}
+      Chapter: ${module.title}
+      Section: ${section.title}
+      ${sectionContext}
+      
+      SOURCE MATERIAL FOR THIS SECTION:
+      ${sourceMaterialForSection}
+    `;
+
+    const systemPrompt = getSectionExpansionPrompt(currentStyleId, courseContext);
+
+    // Generate Content - focused on this specific subsection, formatted completely for one page
+    const generationPrompt = section.content_summary
+      ? `Transform the content for Section: "${section.title}" in Chapter: "${module.title}".
+      FOCUS: This section should cover: ${section.content_summary}
+      IMPORTANT: 
+      - Transform ONLY the relevant portion of the Source Material that relates to this subsection.
+      - Format the COMPLETE content for this subsection - do not truncate or leave content out.
+      - Transform into structured 'theory' and 'example' blocks that will fit on a single page.
+      - Do NOT output the raw source material text verbatim.
+      - Do NOT include content that belongs to other subsections.
+      - Format the text completely and comprehensively using Markdown.
+      - Ensure all key concepts, examples, and explanations are included and properly formatted.
+      - The page height will adjust automatically, so format the full content completely.`
+      : `Transform the content for Chapter: "${module.title}", Section: "${section.title}". 
+      IMPORTANT: 
+      - Transform the Source Material into structured 'theory' and 'example' blocks.
+      - Format the COMPLETE content for this subsection - ensure nothing is left out.
+      - Do NOT output the raw source material text verbatim.
+      - Format the text completely and comprehensively using Markdown.
+      - Ensure all content is properly formatted and will render completely on the page.
+      - The page height will adjust automatically, so include all relevant content.`;
+
+    // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
+    const content = await generateStructuredLayout<any>(
+      generationPrompt,
+      [],
+      systemPrompt,
+      SINGLE_SECTION_SCHEMA,
+      "SECTION CONTENT"
+    );
+
+    // Validate content to ensure no duplicates
+    if (!content.content_blocks || !Array.isArray(content.content_blocks)) {
+      throw new Error('Invalid content_blocks from AI');
+    }
+    
+    // Deduplicate content blocks by content string (in case AI returns duplicates)
+    const seenContents = new Set<string>();
+    const uniqueContentBlocks = content.content_blocks.filter((block: any) => {
+      const contentKey = `${block.block_type}-${block.content?.substring(0, 100)}`;
+      if (seenContents.has(contentKey)) {
+        console.warn('[sectionContentHandler] Duplicate block detected and removed:', contentKey);
+        return false;
+      }
+      seenContents.add(contentKey);
+      return true;
+    });
+    
+    console.log(`[sectionContentHandler] Generated ${uniqueContentBlocks.length} unique blocks (${content.content_blocks.length} total)`);
+
+    const totalChars = uniqueContentBlocks.reduce((sum: number, block: any) => 
+      sum + (block.content?.length || 0), 0
+    );
+    
+    console.log(`[sectionContentHandler] Content size: ${totalChars.toLocaleString()} chars, ${uniqueContentBlocks.length} blocks - formatting as single complete page`);
+
+    // Generate Diagram Prompt
+    const style = getEducationStyleById(currentStyleId);
+    const visualPrompt = `Academic diagram: ${content.visual_prompt}. 
+    Caption: ${content.figure_caption}.
+    Style: Clean, professional, textbook illustration, white background. High resolution.
+    Subject: ${currentLayout.metadata.subject}.`;
+
+    // Return data for the queue callback to handle state updates
+    return {
+      uniqueContentBlocks,
+      activities: content.activities || [],
+      visual_prompt: content.visual_prompt,
+      figure_caption: content.figure_caption,
+      visualPrompt,
+      styleModifier: style.imagePromptModifier
+    };
+  }, []);
+
+  // Set up the content generation handler
   useEffect(() => {
-    // Skip if we're currently updating state (prevents loops)
-    if (isUpdatingStateRef.current) {
+    sectionQueue.setContentHandler(sectionContentHandler);
+  }, [sectionQueue, sectionContentHandler]);
+
+  // Set up visual generation handler
+  useEffect(() => {
+    const visualHandler = async (mIdx: number, sIdx: number, prompt: string, styleModifier: string): Promise<string> => {
+      console.log(`[visualHandler] Starting visual generation for ${mIdx}-${sIdx}...`);
+      const assetUrl = await generateVisualAsset(prompt, styleModifier, '4:3');
+      console.log(`[visualHandler] Image generated successfully for ${mIdx}-${sIdx}`);
+      return assetUrl;
+    };
+    
+    sectionQueue.setVisualHandler(visualHandler);
+  }, [sectionQueue]);
+
+  // Public method to trigger section generation (uses queue)
+  const handleGenerateSection = useCallback((mIdx: number, sIdx: number) => {
+    sectionQueue.queueSectionGeneration(mIdx, sIdx);
+  }, [sectionQueue]);
+
+  // Auto-Generate Content Hook - uses queue system to prevent race conditions
+  useEffect(() => {
+    if (step !== 4 || !state.layout || isGeneratingSection) {
+      return;
+    }
+
+    const activeModule = state.layout.modules[activeModuleIndex];
+    const activeSection = activeModule?.sections[activeSectionIndex];
+    
+    if (!activeSection) {
+      return;
+    }
+
+    const hasContent = activeSection?.content_blocks && activeSection.content_blocks.length > 0;
+    
+    // If section already has content, mark it as completed in the queue
+    if (hasContent) {
+      sectionQueue.markSectionCompleted(activeModuleIndex, activeSectionIndex);
       return;
     }
     
-    if (step === 4 && state.layout && !isGeneratingSection) {
-      const activeModule = state.layout.modules[activeModuleIndex];
-      const activeSection = activeModule?.sections[activeSectionIndex];
-      const sectionKey = `${activeModuleIndex}-${activeSectionIndex}`;
-
-      // Check if section is empty and we haven't processed it recently
-      const hasContent = activeSection?.content_blocks && activeSection.content_blocks.length > 0;
-      
-      // If already generated, mark as processed
-      if (hasContent && lastGeneratedSectionRef.current === sectionKey) {
-        processingRef.current = null;
-        return;
-      }
-      
-      // Only generate if: no content, not currently processing, and not already generated
-      if (activeSection && !hasContent && 
-          processingRef.current !== sectionKey && 
-          lastGeneratedSectionRef.current !== sectionKey) {
-        console.log('[useEffect] Triggering generation for', sectionKey);
-        handleGenerateSection(activeModuleIndex, activeSectionIndex);
-      }
+    // Check if already processing or completed
+    const isCurrentlyProcessing = sectionQueue.isProcessing(activeModuleIndex, activeSectionIndex);
+    const isCompleted = sectionQueue.isCompleted(activeModuleIndex, activeSectionIndex);
+    
+    if (!hasContent && !isCurrentlyProcessing && !isCompleted) {
+      console.log('[useEffect] Queuing section generation for', `${activeModuleIndex}-${activeSectionIndex}`);
+      sectionQueue.queueSectionGeneration(activeModuleIndex, activeSectionIndex);
     }
-  }, [step, activeModuleIndex, activeSectionIndex, isGeneratingSection, handleGenerateSection]);
+  }, [step, activeModuleIndex, activeSectionIndex, isGeneratingSection, state.layout, sectionQueue]);
   
-  // Reset generation tracking when section changes
+  // Mark sections with existing content as completed when layout loads
   useEffect(() => {
-    const sectionKey = `${activeModuleIndex}-${activeSectionIndex}`;
-    // Only reset if we're moving to a different section
-    if (lastGeneratedSectionRef.current && lastGeneratedSectionRef.current !== sectionKey) {
-      // Don't reset processingRef here - let it be cleared naturally
-    }
-  }, [activeModuleIndex, activeSectionIndex]);
-
-  const generateSectionVisual = async (mIdx: number, sIdx: number, prompt: string, styleModifier: string) => {
-    try {
-      // Use 4:3 for academic diagrams (landscape-ish or rectangular)
-      const assetUrl = await generateVisualAsset(prompt, styleModifier, '4:3');
-      
-      setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
-        
-        newSections[sIdx] = {
-          ...newSections[sIdx],
-          generatedImageUrl: assetUrl,
-          isGeneratingImage: false
-        };
-        
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+    if (!state.layout || step !== 4) return;
+    
+    state.layout.modules.forEach((module, mIdx) => {
+      module.sections.forEach((section, sIdx) => {
+        if (section.content_blocks && section.content_blocks.length > 0) {
+          sectionQueue.markSectionCompleted(mIdx, sIdx);
+        }
       });
-    } catch (error) {
-      console.error(error);
-      setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
-        newSections[sIdx] = { ...newSections[sIdx], isGeneratingImage: false };
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
-      });
-    }
-  };
+    });
+  }, [state.layout, step, sectionQueue]);
 
   const handleApproveAndNext = () => {
     if (!state.layout) return;
@@ -640,6 +651,7 @@ export const EducationGenerator: React.FC = () => {
 
       // Render all sections temporarily using React
       // Dynamically import ReactDOM since it's loaded via importmap
+      PDFLoggerService.info('Rendering sections with React...');
       const ReactDOM = await import('react-dom/client');
       root = ReactDOM.createRoot(exportContainer);
       root.render(
@@ -656,11 +668,9 @@ export const EducationGenerator: React.FC = () => {
         )
       );
 
-      // Wait for React to render and images to load using configured delay
-      await new Promise(resolve => setTimeout(resolve, PDF_CONFIG.REACT_RENDER_DELAY_MS));
-      
-      // Additional delay for images to load
-      await new Promise(resolve => setTimeout(resolve, PDF_CONFIG.IMAGE_LOAD_DELAY_MS));
+      // Wait for React to render and images to load properly
+      PDFLoggerService.info('Waiting for content to be ready...');
+      await waitForContentReady(exportContainer, '.education-page', allSections.length);
 
       // Now find all the rendered pages
       const pages = exportContainer.querySelectorAll('.education-page');

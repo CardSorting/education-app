@@ -17,4 +17,5 @@ export * from './utils/dimensions';
 export * from './utils/stats';
 export * from './utils/validation';
 export * from './utils/timeout';
+export * from './utils/rendering';
 
