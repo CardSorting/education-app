@@ -30,7 +30,11 @@ interface LessonRendererProps {
 export const LessonRenderer: React.FC<LessonRendererProps> = ({ section, moduleTitle, isLoading, isPdfExport = false }) => {
   const imageUrl = section.generatedImageUrl;
   const isImageGenerating = section.isGeneratingImage;
-  const PREVIEW_WIDTH = 800; 
+  
+  // Use optimal width for PDF export to avoid scaling artifacts
+  // Printable area: 190mm = 718px at 96 DPI (190 * 3.779527559)
+  // For preview, use standard width; for PDF, use exact printable width
+  const PREVIEW_WIDTH = isPdfExport ? 718 : 800;
   const PREVIEW_HEIGHT = 1100;
   
   // Custom Markdown Components for consistent styling

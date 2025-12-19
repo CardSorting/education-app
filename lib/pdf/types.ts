@@ -5,6 +5,18 @@
 export interface PDFExportOptions {
   title: string;
   elements: NodeListOf<Element>;
+  onProgress?: (progress: PDFExportProgress) => void;
+  timeout?: number;
+}
+
+export interface PDFExportProgress {
+  currentSection: number;
+  totalSections: number;
+  currentPage: number;
+  totalPages: number;
+  percentage: number;
+  stage: 'validating' | 'rendering' | 'capturing' | 'processing' | 'finalizing';
+  message: string;
 }
 
 export interface PageDimensions {

@@ -31,6 +31,15 @@ export const PDF_CONFIG = {
   // Timeouts
   IMAGE_TIMEOUT_MS: 15000,
   RENDER_DELAY_MS: 300,
+  
+  // Export timeouts
+  EXPORT_TIMEOUT_MS: 300000, // 5 minutes for entire export
+  SECTION_TIMEOUT_MS: 60000, // 1 minute per section
+  CANVAS_CAPTURE_TIMEOUT_MS: 30000, // 30 seconds per canvas capture
+  
+  // React rendering delays
+  REACT_RENDER_DELAY_MS: 1000, // Time to wait for React to render
+  IMAGE_LOAD_DELAY_MS: 500, // Additional time for images to load
 } as const;
 
 // Calculate printable area

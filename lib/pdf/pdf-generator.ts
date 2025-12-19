@@ -1,283 +1,174 @@
 /**
  * PDF Generator Service
- * Core logic for generating PDF documents from HTML elements
+ * Orchestrates PDF generation using modular services
  */
 
-import { jsPDF } from 'jspdf';
-import { PDF_CONFIG, PAGE_WIDTH_MM, PAGE_HEIGHT_MM, MAX_CONTENT_DIMENSIONS, PRINTABLE_AREA } from './constants';
-import { captureElement } from './canvas-capture';
-import {
-  scaledPixelsToPixels,
-  calculateScaledDimensions,
-  cropCanvas,
-  contentFitsOnOnePage,
-  sanitizeFilename,
-  formatFileSizeKB,
-  formatFileSizeMB,
-} from './utils';
-import type { PDFExportOptions, PDFGenerationStats } from './types';
+import { PDF_CONFIG, PAGE_WIDTH_MM, PAGE_HEIGHT_MM, PRINTABLE_AREA } from './constants';
+import { PDFDocumentService } from './services/pdf-document';
+import PDFLoggerService from './services/logger';
+import { processContentSection } from './processors/page-processor';
+import { generatePDFStats } from './utils/stats';
+import { validateExportOptions } from './utils/validation';
+import { withTimeout } from './utils/timeout';
+import { sanitizeFilename } from './utils';
+import { PDFGenerationError } from './errors';
+import type { PDFExportOptions, PDFExportProgress } from './types';
 
 /**
- * Logger utility for PDF export operations
+ * Updates progress callback if provided
  */
-class PDFLogger {
-  private static log(level: 'info' | 'warn' | 'error', message: string, ...args: any[]) {
-    const prefix = '[PDF Export]';
-    const method = level === 'info' ? console.log : level === 'warn' ? console.warn : console.error;
-    method(`${prefix} ${message}`, ...args);
-  }
-
-  static info(message: string, ...args: any[]) {
-    this.log('info', message, ...args);
-  }
-
-  static warn(message: string, ...args: any[]) {
-    this.log('warn', message, ...args);
-  }
-
-  static error(message: string, ...args: any[]) {
-    this.log('error', message, ...args);
-  }
-}
-
-/**
- * Processes a single content element that fits on one page
- */
-const processSinglePageContent = async (
-  element: HTMLElement,
-  doc: jsPDF | null,
-  sectionIndex: number
-): Promise<{ doc: jsPDF; imageSizeKB: number }> => {
-  PDFLogger.info(`Section ${sectionIndex + 1} fits on one PDF page`);
-
-  const canvas = await captureElement(element);
-  const elementWidth = element.offsetWidth || 800;
-  const elementHeight = element.scrollHeight;
-
-  // Convert canvas dimensions to pixels
-  const canvasWidthPx = scaledPixelsToPixels(canvas.width, PDF_CONFIG.PRINT_SCALE);
-  const canvasHeightPx = scaledPixelsToPixels(canvas.height, PDF_CONFIG.PRINT_SCALE);
-
-  // Calculate scaled dimensions and positioning
-  const dimensions = calculateScaledDimensions(canvasWidthPx, canvasHeightPx, PDF_CONFIG.PRINT_SCALE);
-
-  // Convert canvas to image
-  const imgData = canvas.toDataURL('image/jpeg', PDF_CONFIG.JPEG_QUALITY);
-  const imageSizeKB = parseFloat(formatFileSizeKB(imgData.length));
-
-  // Create or add page to PDF
-  if (!doc) {
-    doc = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
-      format: [PAGE_WIDTH_MM, PAGE_HEIGHT_MM],
-    });
-  } else {
-    doc.addPage([PAGE_WIDTH_MM, PAGE_HEIGHT_MM], 'portrait');
-  }
-
-  doc.addImage(
-    imgData,
-    'JPEG',
-    dimensions.xOffset,
-    dimensions.yOffset,
-    dimensions.widthMm,
-    dimensions.heightMm
-  );
-
-  return { doc, imageSizeKB };
-};
-
-/**
- * Processes a tall content element by splitting it into multiple pages
- * Ensures no content is cropped by properly sizing chunks
- */
-const processMultiPageContent = async (
-  element: HTMLElement,
-  doc: jsPDF | null,
-  sectionIndex: number
-): Promise<{ doc: jsPDF; totalImageSizeKB: number; pageCount: number }> => {
-  PDFLogger.info(`Section ${sectionIndex + 1} is too tall. Capturing full content and splitting into multiple PDF pages...`);
-
-  // Capture the entire element once
-  const fullCanvas = await captureElement(element);
-  const elementWidth = element.offsetWidth || 800;
-  const elementHeight = element.scrollHeight;
-
-  // Calculate dimensions in scaled pixels
-  const scaledWidth = fullCanvas.width;
-  const scaledHeight = fullCanvas.height;
-  
-  // Calculate the actual content width in pixels (unscaled)
-  const contentWidthPx = scaledPixelsToPixels(scaledWidth, PDF_CONFIG.PRINT_SCALE);
-  const contentWidthMm = contentWidthPx * PDF_CONFIG.PX_TO_MM;
-  
-  // Calculate width scaling factor (content may need to be scaled to fit printable width)
-  const widthScaleFactor = Math.min(PRINTABLE_AREA.WIDTH_MM / contentWidthMm, 1);
-  
-  // Calculate maximum chunk height that will fit in printable area
-  // Account for width scaling: if content is scaled down to fit width, height is also scaled
-  // maxChunkHeightMm = PRINTABLE_AREA.HEIGHT_MM
-  // maxChunkHeightPx = maxChunkHeightMm / (PX_TO_MM * widthScaleFactor)
-  // maxChunkHeightScaled = maxChunkHeightPx * PRINT_SCALE
-  const maxChunkHeightPx = PRINTABLE_AREA.HEIGHT_MM / (PDF_CONFIG.PX_TO_MM * widthScaleFactor);
-  const chunkHeightScaled = maxChunkHeightPx * PDF_CONFIG.PRINT_SCALE;
-
-  // Split the canvas into chunks
-  let currentY = 0;
-  let pageNum = 0;
-  let totalImageSizeKB = 0;
-
-  while (currentY < scaledHeight) {
-    const remainingHeight = scaledHeight - currentY;
-    // Use the smaller of: remaining height or max chunk height
-    // For the last chunk, use all remaining content
-    const chunkHeight = Math.min(remainingHeight, chunkHeightScaled);
-
-    PDFLogger.info(
-      `Section ${sectionIndex + 1}, chunk ${pageNum + 1}: cropping canvas from ${currentY}px, height ${chunkHeight}px`
-    );
-
-    // Crop the canvas to this chunk
-    const chunkCanvas = cropCanvas(fullCanvas, 0, currentY, scaledWidth, chunkHeight);
-
-    // Convert to printable dimensions (unscaled pixels)
-    const chunkWidthPx = scaledPixelsToPixels(chunkCanvas.width, PDF_CONFIG.PRINT_SCALE);
-    const chunkHeightPx = scaledPixelsToPixels(chunkCanvas.height, PDF_CONFIG.PRINT_SCALE);
-
-    // Calculate scaled dimensions and positioning
-    // The chunk should already fit, but we allow scaling to ensure it fits perfectly
-    const dimensions = calculateScaledDimensions(chunkWidthPx, chunkHeightPx, PDF_CONFIG.PRINT_SCALE, true);
-    
-    // Verify the dimensions fit within printable area
-    if (dimensions.heightMm > PRINTABLE_AREA.HEIGHT_MM + 0.1) { // Small tolerance for floating point
-      PDFLogger.warn(
-        `Chunk ${pageNum + 1} height (${dimensions.heightMm.toFixed(2)}mm) exceeds printable area (${PRINTABLE_AREA.HEIGHT_MM}mm). This may cause cropping.`
-      );
+const updateProgress = (
+  onProgress: PDFExportOptions['onProgress'],
+  progress: PDFExportProgress
+): void => {
+  if (onProgress) {
+    try {
+      onProgress(progress);
+    } catch (error) {
+      PDFLoggerService.warn('Progress callback error:', error);
     }
-
-    // Convert to image
-    const imgData = chunkCanvas.toDataURL('image/jpeg', PDF_CONFIG.JPEG_QUALITY);
-    const imageSizeKB = parseFloat(formatFileSizeKB(imgData.length));
-    totalImageSizeKB += imageSizeKB;
-
-    // Create or add page to PDF
-    if (!doc) {
-      doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: [PAGE_WIDTH_MM, PAGE_HEIGHT_MM],
-      });
-    } else {
-      doc.addPage([PAGE_WIDTH_MM, PAGE_HEIGHT_MM], 'portrait');
-    }
-
-    doc.addImage(
-      imgData,
-      'JPEG',
-      dimensions.xOffset,
-      dimensions.yOffset,
-      dimensions.widthMm,
-      dimensions.heightMm
-    );
-
-    pageNum++;
-    PDFLogger.info(`Section ${sectionIndex + 1}, chunk ${pageNum} → PDF page (${imageSizeKB.toFixed(2)} KB)`);
-
-    // Move to next chunk
-    // For the last chunk, we've already processed all remaining content
-    if (currentY + chunkHeight >= scaledHeight) {
-      break;
-    }
-    
-    // Move forward, but account for potential overlap to ensure no gaps
-    // Since we're using exact chunk heights, we can move by the chunk height
-    currentY += chunkHeight;
   }
-
-  return { doc, totalImageSizeKB, pageCount: pageNum };
-};
-
-/**
- * Generates PDF statistics for logging
- */
-const generateStats = (
-  totalImageSizeKB: number,
-  totalPdfPages: number
-): PDFGenerationStats => {
-  return {
-    totalPages: totalPdfPages,
-    totalImageSizeKB,
-    averageSizeKB: parseFloat((totalImageSizeKB / totalPdfPages).toFixed(2)),
-    totalSizeMB: formatFileSizeMB(totalImageSizeKB * 1024),
-  };
-};
-
-/**
- * Logs PDF generation statistics
- */
-const logGenerationStats = (stats: PDFGenerationStats, title: string): void => {
-  PDFLogger.info('Export complete!');
-  PDFLogger.info(`Total PDF pages: ${stats.totalPages}`);
-  PDFLogger.info(`Total image data: ${stats.totalSizeMB} MB (avg ${stats.averageSizeKB} KB per page)`);
-  PDFLogger.info(
-    `Settings: Scale ${PDF_CONFIG.PRINT_SCALE}x, JPEG Quality ${(PDF_CONFIG.JPEG_QUALITY * 100).toFixed(0)}%`
-  );
-  PDFLogger.info(`Page size: ${PAGE_WIDTH_MM}mm x ${PAGE_HEIGHT_MM}mm (A4)`);
-  PDFLogger.info(`Saving as ${sanitizeFilename(title)}.pdf`);
 };
 
 /**
  * Main PDF generation function
+ * Orchestrates the PDF export process using modular services
+ * @throws {PDFGenerationError} If PDF generation fails
  */
-export const generatePDF = async ({ title, elements }: PDFExportOptions): Promise<void> => {
-  if (elements.length === 0) {
-    PDFLogger.warn('No pages found to export');
-    alert('No pages found to export. Please generate some content first.');
-    return;
-  }
+export const generatePDF = async (options: PDFExportOptions): Promise<void> => {
+  const { title, elements, onProgress, timeout = PDF_CONFIG.EXPORT_TIMEOUT_MS } = options;
 
-  PDFLogger.info(`Starting export of ${elements.length} content section(s)`);
-  PDFLogger.info(`Using standard print size: ${PAGE_WIDTH_MM}mm x ${PAGE_HEIGHT_MM}mm (A4)`);
-  PDFLogger.info(`Printable area: ${PRINTABLE_AREA.WIDTH_MM}mm x ${PRINTABLE_AREA.HEIGHT_MM}mm`);
+  try {
+    // Validate inputs
+    updateProgress(onProgress, {
+      currentSection: 0,
+      totalSections: elements.length,
+      currentPage: 0,
+      totalPages: 0,
+      percentage: 0,
+      stage: 'validating',
+      message: 'Validating export options...',
+    });
 
-  let doc: jsPDF | null = null;
-  let totalImageSizeKB = 0;
-  let totalPdfPages = 0;
+    validateExportOptions({ title, elements });
 
-  // Process each content element
-  for (let i = 0; i < elements.length; i++) {
-    PDFLogger.info(`Processing content section ${i + 1} of ${elements.length}...`);
-    const pageElement = elements[i] as HTMLElement;
+    // Log export start
+    PDFLoggerService.exportStart(
+      elements.length,
+      `${PAGE_WIDTH_MM}mm x ${PAGE_HEIGHT_MM}mm (A4)`,
+      `${PRINTABLE_AREA.WIDTH_MM}mm x ${PRINTABLE_AREA.HEIGHT_MM}mm`
+    );
 
-    const elementWidth = pageElement.offsetWidth || 800;
-    const elementHeight = pageElement.scrollHeight;
+    updateProgress(onProgress, {
+      currentSection: 0,
+      totalSections: elements.length,
+      currentPage: 0,
+      totalPages: 0,
+      percentage: 5,
+      stage: 'rendering',
+      message: 'Initializing PDF document...',
+    });
 
-    PDFLogger.info(`Section ${i + 1} dimensions: ${elementWidth}x${elementHeight}px`);
+    // Initialize PDF document service
+    const docService = new PDFDocumentService();
+    let totalImageSizeKB = 0;
+    let totalPdfPages = 0;
 
-    // Determine if content fits on one page or needs splitting
-    if (contentFitsOnOnePage(elementHeight)) {
-      const result = await processSinglePageContent(pageElement, doc, i);
-      doc = result.doc;
-      totalImageSizeKB += result.imageSizeKB;
-      totalPdfPages++;
-      PDFLogger.info(`Section ${i + 1} → PDF page ${totalPdfPages} (${result.imageSizeKB.toFixed(2)} KB)`);
-    } else {
-      const result = await processMultiPageContent(pageElement, doc, i);
-      doc = result.doc;
+    // Process each content element
+    for (let i = 0; i < elements.length; i++) {
+      const pageElement = elements[i] as HTMLElement;
+      const elementWidth = pageElement.offsetWidth || 800;
+      const elementHeight = pageElement.scrollHeight;
+
+      const sectionProgress = ((i + 1) / elements.length) * 90; // 90% for processing, 10% for finalizing
+
+      updateProgress(onProgress, {
+        currentSection: i + 1,
+        totalSections: elements.length,
+        currentPage: totalPdfPages,
+        totalPages: totalPdfPages, // Will be updated after processing
+        percentage: Math.round(sectionProgress),
+        stage: 'processing',
+        message: `Processing section ${i + 1} of ${elements.length}...`,
+      });
+
+      PDFLoggerService.sectionStart(i + 1, elements.length);
+      PDFLoggerService.sectionDimensions(i + 1, elementWidth, elementHeight);
+
+      // Process section with timeout
+      const sectionPromise = processContentSection(pageElement, docService, i);
+      const result = await withTimeout(
+        sectionPromise,
+        PDF_CONFIG.SECTION_TIMEOUT_MS,
+        `Section ${i + 1} processing timed out`
+      );
+
       totalImageSizeKB += result.totalImageSizeKB;
       totalPdfPages += result.pageCount;
     }
-  }
 
-  if (doc) {
-    const stats = generateStats(totalImageSizeKB, totalPdfPages);
-    logGenerationStats(stats, title);
+    updateProgress(onProgress, {
+      currentSection: elements.length,
+      totalSections: elements.length,
+      currentPage: totalPdfPages,
+      totalPages: totalPdfPages,
+      percentage: 95,
+      stage: 'finalizing',
+      message: 'Finalizing PDF...',
+    });
 
+    // Generate and log statistics
+    const stats = generatePDFStats(totalImageSizeKB, totalPdfPages);
     const safeTitle = sanitizeFilename(title);
-    doc.save(`${safeTitle}.pdf`);
-  } else {
-    throw new Error('Failed to create PDF document');
+
+    PDFLoggerService.exportComplete({
+      totalPages: stats.totalPages,
+      totalSizeMB: stats.totalSizeMB,
+      averageSizeKB: stats.averageSizeKB,
+      scale: PDF_CONFIG.PRINT_SCALE,
+      quality: Math.round(PDF_CONFIG.JPEG_QUALITY * 100),
+      pageSize: `${PAGE_WIDTH_MM}mm x ${PAGE_HEIGHT_MM}mm (A4)`,
+      filename: `${safeTitle}.pdf`,
+    });
+
+    updateProgress(onProgress, {
+      currentSection: elements.length,
+      totalSections: elements.length,
+      currentPage: totalPdfPages,
+      totalPages: totalPdfPages,
+      percentage: 100,
+      stage: 'finalizing',
+      message: 'Saving PDF...',
+    });
+
+    // Save PDF
+    docService.save(`${safeTitle}.pdf`);
+
+    updateProgress(onProgress, {
+      currentSection: elements.length,
+      totalSections: elements.length,
+      currentPage: totalPdfPages,
+      totalPages: totalPdfPages,
+      percentage: 100,
+      stage: 'finalizing',
+      message: 'Export complete!',
+    });
+  } catch (error) {
+    const errorMessage =
+      error instanceof Error
+        ? error.message
+        : 'Unknown error occurred during PDF generation';
+
+    PDFLoggerService.error('PDF generation failed:', errorMessage);
+
+    if (error instanceof PDFGenerationError) {
+      throw error;
+    }
+
+    throw new PDFGenerationError(
+      `Failed to generate PDF: ${errorMessage}`,
+      error instanceof Error ? error : undefined
+    );
   }
 };
 

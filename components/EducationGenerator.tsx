@@ -3,6 +3,10 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { EducationState, EducationArtifact, EducationSection, EducationModule, EducationStyleId } from '../types';
 import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
 import { generateMagazinePDF } from '../lib/pdf-service';
+import { calculateOptimalContentWidth } from '../lib/pdf/page-splitter';
+import { PDF_CONFIG } from '../lib/pdf/constants';
+import PDFLoggerService from '../lib/pdf/services/logger';
+import type { PDFExportProgress } from '../lib/pdf/types';
 import { useMedia } from '../hooks/use-media';
 import { 
   EDUCATION_STYLES, 
@@ -605,11 +609,13 @@ export const EducationGenerator: React.FC = () => {
     
     try {
       // Create a temporary hidden container to render all sections for export
+      // Use optimal width that matches printable area for 1:1 pixel mapping
+      const optimalWidth = calculateOptimalContentWidth();
       exportContainer = document.createElement('div');
       exportContainer.style.position = 'fixed';
       exportContainer.style.left = '-9999px';
       exportContainer.style.top = '0';
-      exportContainer.style.width = '800px';
+      exportContainer.style.width = `${optimalWidth}px`;
       exportContainer.style.zIndex = '-9999';
       exportContainer.className = 'pdf-export-container';
       document.body.appendChild(exportContainer);
@@ -626,7 +632,7 @@ export const EducationGenerator: React.FC = () => {
         });
       });
 
-      console.log(`[PDF Export] Found ${allSections.length} section(s) with content to export`);
+      PDFLoggerService.info(`Found ${allSections.length} section(s) with content to export`);
 
       if (allSections.length === 0) {
         throw new Error('No sections with content found to export. Please generate some content first.');
@@ -650,43 +656,58 @@ export const EducationGenerator: React.FC = () => {
         )
       );
 
-      // Wait for React to render and images to load
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      // Wait for React to render and images to load using configured delay
+      await new Promise(resolve => setTimeout(resolve, PDF_CONFIG.REACT_RENDER_DELAY_MS));
+      
+      // Additional delay for images to load
+      await new Promise(resolve => setTimeout(resolve, PDF_CONFIG.IMAGE_LOAD_DELAY_MS));
 
       // Now find all the rendered pages
       const pages = exportContainer.querySelectorAll('.education-page');
-      console.log(`[PDF Export] Found ${pages.length} page element(s) in export container`);
+      PDFLoggerService.info(`Found ${pages.length} page element(s) in export container`);
 
       if (pages.length === 0) {
         throw new Error('No pages rendered. Please try again.');
       }
 
       if (pages.length !== allSections.length) {
-        console.warn(`[PDF Export] Warning: Expected ${allSections.length} pages but found ${pages.length}`);
+        PDFLoggerService.warn(`Expected ${allSections.length} pages but found ${pages.length}`);
       }
+
+      // Progress tracking callback
+      const handleProgress = (progress: PDFExportProgress) => {
+        // Could update UI here with progress information
+        PDFLoggerService.info(
+          `Progress: ${progress.percentage}% - ${progress.message} (${progress.currentSection}/${progress.totalSections} sections, ${progress.currentPage}/${progress.totalPages} pages)`
+        );
+      };
 
       await generateMagazinePDF({ 
         title: state.layout.metadata.title, 
-        elements: pages 
+        elements: pages,
+        onProgress: handleProgress
       });
 
     } catch (error) {
-      console.error('PDF Generation failed', error);
-      alert('Failed to generate PDF: ' + (error instanceof Error ? error.message : 'Unknown error'));
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
+      PDFLoggerService.error('PDF Generation failed:', errorMessage);
+      
+      // Better error handling - could show a toast or modal instead of alert
+      alert(`Failed to generate PDF: ${errorMessage}\n\nPlease try again or contact support if the issue persists.`);
     } finally {
       // Clean up
       if (root) {
         try {
           root.unmount();
         } catch (e) {
-          console.warn('Error unmounting React root:', e);
+          PDFLoggerService.warn('Error unmounting React root:', e);
         }
       }
       if (exportContainer && exportContainer.parentNode) {
         try {
           document.body.removeChild(exportContainer);
         } catch (e) {
-          console.warn('Error removing export container:', e);
+          PDFLoggerService.warn('Error removing export container:', e);
         }
       }
       setIsExporting(false);
