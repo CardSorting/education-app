@@ -255,9 +255,12 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
   /**
    * Queue a section for content generation
    * Returns false if already queued or processing
+   * Implements idempotency and comprehensive validation
    */
   const queueSectionGeneration = useCallback((mIdx: number, sIdx: number): boolean => {
     const sectionKey = `${mIdx}-${sIdx}`;
+    
+    // Comprehensive validation checks with early returns
     
     // Check if already completed
     if (completedSectionsRef.current.has(sectionKey)) {
@@ -271,7 +274,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
       return false;
     }
 
-    // Check if already in queue
+    // Check if already in queue (idempotency check)
     if (contentQueueRef.current?.hasTask(task => 
       task.moduleIndex === mIdx && task.sectionIndex === sIdx
     )) {
@@ -279,24 +282,62 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
       return false;
     }
 
+    // Validate queue is initialized
     if (!contentQueueRef.current) {
       console.warn(`[useSectionQueue] Queue not initialized, cannot queue section ${sectionKey}`);
       return false;
     }
 
+    // Validate indices are non-negative
+    if (mIdx < 0 || sIdx < 0) {
+      console.error(`[useSectionQueue] Invalid indices: ${sectionKey} (must be non-negative)`);
+      return false;
+    }
+
     try {
-      contentQueueRef.current.add({
+      const taskId = contentQueueRef.current.add({
         moduleIndex: mIdx,
         sectionIndex: sIdx,
         sectionKey
       });
-      console.log(`[useSectionQueue] Queued section generation: ${sectionKey}`);
+      
+      // Enhanced logging with task ID for observability
+      console.log(`[useSectionQueue] Queued section generation: ${sectionKey} (task: ${taskId})`);
+      
+      // Update status if callback provided
+      if (onStatusChange) {
+        const status = contentQueueRef.current.getStatus();
+        const visualStatus = visualQueueRef.current?.getStatus();
+        if (status && visualStatus) {
+          onStatusChange({
+            queued: status.queued + visualStatus.queued,
+            active: status.active + visualStatus.active,
+            isShuttingDown: status.isShuttingDown || visualStatus.isShuttingDown,
+            metrics: {
+              totalTasks: status.metrics.totalTasks + visualStatus.metrics.totalTasks,
+              completedTasks: status.metrics.completedTasks + visualStatus.metrics.completedTasks,
+              failedTasks: status.metrics.failedTasks + visualStatus.metrics.failedTasks,
+              retriedTasks: status.metrics.retriedTasks + visualStatus.metrics.retriedTasks,
+              averageTaskDuration: (status.metrics.averageTaskDuration + visualStatus.metrics.averageTaskDuration) / 2,
+              currentThroughput: status.metrics.currentThroughput + visualStatus.metrics.currentThroughput,
+            },
+          });
+        }
+      }
+      
       return true;
     } catch (error) {
-      console.error(`[useSectionQueue] Failed to queue section ${sectionKey}:`, error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      console.error(`[useSectionQueue] Failed to queue section ${sectionKey}:`, errorMessage);
+      
+      // Emit error event if queue supports it
+      if (contentQueueRef.current && 'emit' in contentQueueRef.current) {
+        (contentQueueRef.current as any).emit('error', error);
+      }
+      
       return false;
     }
-  }, []);
+  }, [onStatusChange]);
 
   /**
    * Set the actual content generation handler

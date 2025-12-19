@@ -2,7 +2,7 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import { EducationSection, EducationContentBlock } from '../../types';
-import { calculateMaxPageHeight, calculateOptimalContentWidth } from '../../lib/pdf/page-splitter';
+import { calculateMaxPageHeight, calculateOptimalContentWidth } from '../../lib/print-utils';
 import { 
   BookOpen, 
   Activity, 

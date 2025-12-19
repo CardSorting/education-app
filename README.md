@@ -46,5 +46,5 @@ npm run dev
 - Vite
 - Tailwind CSS
 - Google Gemini AI
-- jsPDF & html2canvas for PDF generation
+- Browser Print API for PDF export (native, no dependencies)
 

@@ -2,17 +2,26 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { EducationState, EducationArtifact, EducationSection, EducationModule, EducationStyleId } from '../types';
 import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
-import { generateMagazinePDF } from '../lib/pdf-service';
-import { calculateOptimalContentWidth, calculateContentConstraints } from '../lib/pdf/page-splitter';
+import { exportToPDFViaPrint } from '../lib/pdf-print-service';
+import { calculateContentConstraints } from '../lib/print-utils';
 
 // Calculate content constraints once at module level for UI display
 const CONTENT_CONSTRAINTS = calculateContentConstraints();
-import { waitForContentReady } from '../lib/pdf/utils/rendering';
-import { injectPrintCSS } from '../lib/pdf/utils/css-injector';
-import PDFLoggerService from '../lib/pdf/services/logger';
-import type { PDFExportProgress } from '../lib/pdf/types';
 import { useMedia } from '../hooks/use-media';
 import { useSectionQueue, type SectionGenerationTask } from '../hooks/use-section-queue';
+import { 
+  findNextSectionNeedingGeneration,
+  updateSectionInLayout,
+  validateSectionForGeneration,
+  calculateQueueProgress,
+  type NextSectionCandidate,
+} from '../lib/queue/section-queue-utils';
+import {
+  handleErrorWithCircuitBreaker,
+  canProceedWithOperation,
+  recordOperationSuccess,
+  type ClassifiedError,
+} from '../lib/queue/error-handler';
 import { 
   EDUCATION_STYLES, 
   SINGLE_SECTION_SCHEMA, 
@@ -94,75 +103,165 @@ export const EducationGenerator: React.FC = () => {
     setState(prev => ({ ...prev, images: media }));
   }, [media]);
 
+  // Track completed sections for progress calculation
+  const completedSectionsRef = useRef<Set<string>>(new Set());
+
   // Queue system for section generation - prevents race conditions
+  // Uses world-class patterns: error handling, circuit breakers, immutable updates
   const sectionQueue = useSectionQueue({
     onContentGenerated: async (mIdx, sIdx, contentData) => {
-      // This is called after content generation completes
-      const { uniqueContentBlocks, activities, visual_prompt, figure_caption, visualPrompt, styleModifier } = contentData;
-      
-      setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
-        const section = newSections[sIdx];
+      try {
+        // Record success for circuit breaker
+        recordOperationSuccess('content-generation');
         
-        newSections[sIdx] = {
-          section_number: section.section_number,
-          title: section.title,
-          learning_goal: section.learning_goal,
-          content_blocks: uniqueContentBlocks,
-          activities: [...(activities || [])],
-          layout_description: visual_prompt,
-          figure_caption: figure_caption,
-          generatedImageUrl: undefined,
-          isGeneratingImage: true
-        };
+        const { uniqueContentBlocks, activities, visual_prompt, figure_caption, visualPrompt, styleModifier } = contentData;
         
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
-      });
+        // Use immutable update utility for better performance
+        setState(prev => {
+          if (!prev.layout) return prev;
+          
+          return {
+            ...prev,
+            layout: updateSectionInLayout(prev.layout, mIdx, sIdx, (section) => ({
+              ...section,
+              content_blocks: uniqueContentBlocks,
+              activities: [...(activities || [])],
+              layout_description: visual_prompt,
+              figure_caption: figure_caption,
+              generatedImageUrl: undefined,
+              isGeneratingImage: true,
+            })),
+          };
+        });
 
-      // Queue visual generation separately
-      if (visualPrompt && styleModifier) {
-        sectionQueue.queueVisualGeneration(mIdx, sIdx, visualPrompt, styleModifier);
+        // Queue visual generation separately (non-blocking)
+        if (visualPrompt && styleModifier) {
+          sectionQueue.queueVisualGeneration(mIdx, sIdx, visualPrompt, styleModifier);
+        }
+      } catch (error) {
+        // Handle errors with circuit breaker
+        const classified = handleErrorWithCircuitBreaker('content-generation', error, {
+          moduleIndex: mIdx,
+          sectionIndex: sIdx,
+        });
+        
+        setState(prev => ({
+          ...prev,
+          error: classified.userMessage,
+        }));
       }
     },
     onVisualGenerated: (mIdx, sIdx, imageUrl) => {
-      setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
+      try {
+        // Record success for circuit breaker
+        recordOperationSuccess('visual-generation');
         
-        newSections[sIdx] = {
-          ...newSections[sIdx],
-          generatedImageUrl: imageUrl,
-          isGeneratingImage: false
-        };
+        // Use immutable update utility
+        setState(prev => {
+          if (!prev.layout) return prev;
+          
+          return {
+            ...prev,
+            layout: updateSectionInLayout(prev.layout, mIdx, sIdx, (section) => ({
+              ...section,
+              generatedImageUrl: imageUrl,
+              isGeneratingImage: false,
+            })),
+          };
+        });
+      } catch (error) {
+        const classified = handleErrorWithCircuitBreaker('visual-generation', error, {
+          moduleIndex: mIdx,
+          sectionIndex: sIdx,
+        });
         
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
-      });
+        console.error(`[SectionQueue] Error updating visual for ${mIdx}-${sIdx}:`, classified.error);
+      }
     },
     onError: (mIdx, sIdx, error) => {
-      console.error(`[SectionQueue] Error generating section ${mIdx}-${sIdx}:`, error);
-      setState(prev => ({...prev, error: `Section generation failed: ${error.message}`}));
+      // Classify and handle error with circuit breaker
+      const classified = handleErrorWithCircuitBreaker('section-generation', error, {
+        moduleIndex: mIdx,
+        sectionIndex: sIdx,
+      });
       
-      // Reset generating state on error
       setState(prev => {
-        if (!prev.layout) return prev;
-        const newModules = [...prev.layout.modules];
-        const newSections = [...newModules[mIdx].sections];
-        newSections[sIdx] = { ...newSections[sIdx], isGeneratingImage: false };
-        newModules[mIdx] = { ...newModules[mIdx], sections: newSections };
-        return { ...prev, layout: { ...prev.layout, modules: newModules } };
+        const updatedState = {
+          ...prev,
+          error: classified.userMessage,
+        };
+        
+        // Reset generating state on error using immutable update
+        if (prev.layout) {
+          updatedState.layout = updateSectionInLayout(prev.layout, mIdx, sIdx, (section) => ({
+            ...section,
+            isGeneratingImage: false,
+          }));
+        }
+        
+        return updatedState;
       });
     },
     onGenerationStart: (mIdx, sIdx) => {
       setIsGeneratingSection(true);
+      console.log(`[SectionQueue] Starting generation for section ${mIdx}-${sIdx}`);
     },
     onGenerationComplete: (mIdx, sIdx) => {
       setIsGeneratingSection(false);
-    }
+      
+      // Mark section as completed
+      const sectionKey = `${mIdx}-${sIdx}`;
+      completedSectionsRef.current.add(sectionKey);
+      
+      // Automatically queue the next unprocessed section using optimized utility
+      const currentLayout = stateRef.current.layout;
+      if (!currentLayout) {
+        console.warn('[onGenerationComplete] No layout available for auto-queue');
+        return;
+      }
+      
+      // Use optimized utility function to find next section
+      const nextCandidate = findNextSectionNeedingGeneration(
+        currentLayout,
+        mIdx,
+        sIdx,
+        (nextMIdx, nextSIdx) => sectionQueue.isProcessing(nextMIdx, nextSIdx),
+        (nextMIdx, nextSIdx) => sectionQueue.isCompleted(nextMIdx, nextSIdx)
+      );
+      
+      if (nextCandidate) {
+        // Validate before queueing
+        const validation = validateSectionForGeneration(
+          currentLayout,
+          nextCandidate.moduleIndex,
+          nextCandidate.sectionIndex
+        );
+        
+        if (validation.valid) {
+          console.log(
+            `[onGenerationComplete] Auto-queuing next section: ${nextCandidate.moduleIndex}-${nextCandidate.sectionIndex}`
+          );
+          sectionQueue.queueSectionGeneration(nextCandidate.moduleIndex, nextCandidate.sectionIndex);
+        } else {
+          console.warn(
+            `[onGenerationComplete] Cannot queue invalid section: ${validation.error}`
+          );
+        }
+      } else {
+        // Calculate and log progress
+        const progress = calculateQueueProgress(currentLayout, completedSectionsRef.current);
+        console.log(
+          `[onGenerationComplete] All sections processed. Progress: ${progress.completed}/${progress.total} (${progress.percentage}%)`
+        );
+      }
+    },
+    onStatusChange: (status) => {
+      // Optional: Add observability/metrics tracking here
+      // Could integrate with analytics, monitoring services, etc.
+      if (status.active === 0 && status.queued === 0) {
+        console.log('[SectionQueue] Queue drained - all tasks completed');
+      }
+    },
   });
 
   const handleNextStep = () => {
@@ -420,24 +519,28 @@ export const EducationGenerator: React.FC = () => {
   };
 
   // STEP 2: BUILD SECTION - Task handler for queue
+  // Production-grade handler with comprehensive error handling and validation
   const sectionContentHandler = useCallback(async (task: SectionGenerationTask) => {
     const { moduleIndex: mIdx, sectionIndex: sIdx } = task;
+    
+    // Check circuit breaker before proceeding
+    if (!canProceedWithOperation('content-generation')) {
+      throw new Error('Content generation is temporarily unavailable due to repeated failures. Please try again later.');
+    }
     
     // Access current state via ref to avoid dependency issues
     const currentLayout = stateRef.current.layout;
     const currentTranscript = stateRef.current.transcript;
     const currentStyleId = stateRef.current.selectedStyleId;
     
-    if (!currentLayout) {
-      throw new Error('No layout available');
+    // Validate layout and section with utility function
+    const validation = validateSectionForGeneration(currentLayout, mIdx, sIdx);
+    if (!validation.valid) {
+      throw new Error(validation.error || 'Invalid section for generation');
     }
     
-    const module = currentLayout.modules[mIdx];
+    const module = currentLayout!.modules[mIdx];
     const section = module.sections[sIdx];
-    
-    if (!section) {
-      throw new Error(`Section ${sIdx} not found in module ${mIdx}`);
-    }
 
     // Build focused context for this specific subsection
     const sectionContext = section.content_summary 
@@ -504,18 +607,38 @@ export const EducationGenerator: React.FC = () => {
       - Each content block should be focused: 2-4 sentences per paragraph, max 3-4 paragraphs per block.
       - Ensure all content fits within the constraints and will render completely on the page.`;
 
-    // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
-    const content = await generateStructuredLayout<any>(
-      generationPrompt,
-      [],
-      systemPrompt,
-      SINGLE_SECTION_SCHEMA,
-      "SECTION CONTENT"
-    );
+    // Generate content with error handling
+    let content;
+    try {
+      // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
+      content = await generateStructuredLayout<any>(
+        generationPrompt,
+        [],
+        systemPrompt,
+        SINGLE_SECTION_SCHEMA,
+        "SECTION CONTENT"
+      );
+    } catch (error) {
+      // Classify and re-throw with better context
+      const classified = handleErrorWithCircuitBreaker('content-generation', error, {
+        moduleIndex: mIdx,
+        sectionIndex: sIdx,
+        sectionTitle: section.title,
+      });
+      throw new Error(`${classified.userMessage} (Section: ${section.title})`);
+    }
 
-    // Validate content to ensure no duplicates
+    // Validate content to ensure no duplicates and proper structure
+    if (!content || typeof content !== 'object') {
+      throw new Error('Invalid content structure from AI');
+    }
+    
     if (!content.content_blocks || !Array.isArray(content.content_blocks)) {
-      throw new Error('Invalid content_blocks from AI');
+      throw new Error('Invalid content_blocks from AI: expected array');
+    }
+    
+    if (content.content_blocks.length === 0) {
+      throw new Error('No content blocks generated');
     }
     
     // Deduplicate content blocks by content string (in case AI returns duplicates)
@@ -579,8 +702,16 @@ export const EducationGenerator: React.FC = () => {
   }, [sectionQueue]);
 
   // Auto-Generate Content Hook - uses queue system to prevent race conditions
+  // Optimized with validation and circuit breaker checks
   useEffect(() => {
     if (step !== 4 || !state.layout || isGeneratingSection) {
+      return;
+    }
+
+    // Validate section before processing
+    const validation = validateSectionForGeneration(state.layout, activeModuleIndex, activeSectionIndex);
+    if (!validation.valid) {
+      console.warn(`[Auto-Generate] Invalid section: ${validation.error}`);
       return;
     }
 
@@ -596,6 +727,8 @@ export const EducationGenerator: React.FC = () => {
     // If section already has content, mark it as completed in the queue
     if (hasContent) {
       sectionQueue.markSectionCompleted(activeModuleIndex, activeSectionIndex);
+      const sectionKey = `${activeModuleIndex}-${activeSectionIndex}`;
+      completedSectionsRef.current.add(sectionKey);
       return;
     }
     
@@ -603,9 +736,14 @@ export const EducationGenerator: React.FC = () => {
     const isCurrentlyProcessing = sectionQueue.isProcessing(activeModuleIndex, activeSectionIndex);
     const isCompleted = sectionQueue.isCompleted(activeModuleIndex, activeSectionIndex);
     
+    // Check circuit breaker before queueing
     if (!hasContent && !isCurrentlyProcessing && !isCompleted) {
-      console.log('[useEffect] Queuing section generation for', `${activeModuleIndex}-${activeSectionIndex}`);
-      sectionQueue.queueSectionGeneration(activeModuleIndex, activeSectionIndex);
+      if (canProceedWithOperation('content-generation')) {
+        console.log('[useEffect] Queuing section generation for', `${activeModuleIndex}-${activeSectionIndex}`);
+        sectionQueue.queueSectionGeneration(activeModuleIndex, activeSectionIndex);
+      } else {
+        console.warn('[useEffect] Circuit breaker open, skipping queue for', `${activeModuleIndex}-${activeSectionIndex}`);
+      }
     }
   }, [step, activeModuleIndex, activeSectionIndex, isGeneratingSection, state.layout, sectionQueue]);
   
@@ -638,27 +776,7 @@ export const EducationGenerator: React.FC = () => {
     if (!state.layout) return;
     setIsExporting(true);
     
-    let exportContainer: HTMLElement | null = null;
-    let root: any = null;
-    let cleanupCSS: (() => void) | null = null;
-    
     try {
-      // Inject print-optimized CSS for PDF export
-      PDFLoggerService.info('Injecting print CSS styles...');
-      cleanupCSS = injectPrintCSS();
-      
-      // Create a temporary hidden container to render all sections for export
-      // Use optimal width that matches printable area for 1:1 pixel mapping
-      const optimalWidth = calculateOptimalContentWidth();
-      exportContainer = document.createElement('div');
-      exportContainer.style.position = 'fixed';
-      exportContainer.style.left = '-9999px';
-      exportContainer.style.top = '0';
-      exportContainer.style.width = `${optimalWidth}px`;
-      exportContainer.style.zIndex = '-9999';
-      exportContainer.className = 'pdf-export-container';
-      document.body.appendChild(exportContainer);
-
       // Collect all sections with content from all modules
       const allSections: Array<{ module: typeof state.layout.modules[0], section: typeof state.layout.modules[0]['sections'][0] }> = [];
       
@@ -671,91 +789,48 @@ export const EducationGenerator: React.FC = () => {
         });
       });
 
-      PDFLoggerService.info(`Found ${allSections.length} section(s) with content to export`);
-
       if (allSections.length === 0) {
         throw new Error('No sections with content found to export. Please generate some content first.');
       }
 
-      // Render all sections temporarily using React
-      // Dynamically import ReactDOM since it's loaded via importmap
-      PDFLoggerService.info('Rendering sections with React...');
-      const ReactDOM = await import('react-dom/client');
-      root = ReactDOM.createRoot(exportContainer);
-      root.render(
-        React.createElement(React.Fragment, null,
-          ...allSections.map(({ module, section }, idx) => 
-            React.createElement(LessonRenderer, {
-              key: `export-${idx}`,
-              section: section,
-              moduleTitle: module.title,
-              isLoading: false,
-              isPdfExport: true
-            })
-          )
-        )
-      );
-
-      // Wait for React to render and images to load properly
-      PDFLoggerService.info('Waiting for content to be ready...');
-      await waitForContentReady(exportContainer, '.education-page', allSections.length);
-
-      // Now find all the rendered pages
-      const pages = exportContainer.querySelectorAll('.education-page');
-      PDFLoggerService.info(`Found ${pages.length} page element(s) in export container`);
-
-      if (pages.length === 0) {
-        throw new Error('No pages rendered. Please try again.');
-      }
-
-      if (pages.length !== allSections.length) {
-        PDFLoggerService.warn(`Expected ${allSections.length} pages but found ${pages.length}`);
-      }
-
       // Progress tracking callback
-      const handleProgress = (progress: PDFExportProgress) => {
-        // Could update UI here with progress information
-        PDFLoggerService.info(
-          `Progress: ${progress.percentage}% - ${progress.message} (${progress.currentSection}/${progress.totalSections} sections, ${progress.currentPage}/${progress.totalPages} pages)`
-        );
+      const handleProgress = (message: string) => {
+        console.log('[PDF Export]', message);
       };
 
-      await generateMagazinePDF({ 
-        title: state.layout.metadata.title, 
-        elements: pages,
-        onProgress: handleProgress
+      // Render function for React components
+      const renderSection = async (
+        container: HTMLElement,
+        module: typeof state.layout.modules[0],
+        section: typeof state.layout.modules[0]['sections'][0]
+      ) => {
+        const ReactDOM = await import('react-dom/client');
+        const root = ReactDOM.createRoot(container);
+        root.render(
+          React.createElement(LessonRenderer, {
+            section: section,
+            moduleTitle: module.title,
+            isLoading: false,
+            isPdfExport: true
+          })
+        );
+        
+        // Wait for React to render
+        await new Promise(resolve => setTimeout(resolve, 100));
+      };
+
+      await exportToPDFViaPrint(allSections, {
+        title: state.layout.metadata.title,
+        onProgress: handleProgress,
+        renderSection
       });
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
-      PDFLoggerService.error('PDF Generation failed:', errorMessage);
+      console.error('[PDF Export] Failed:', errorMessage);
       
-      // Better error handling - could show a toast or modal instead of alert
-      alert(`Failed to generate PDF: ${errorMessage}\n\nPlease try again or contact support if the issue persists.`);
+      alert(`Failed to export PDF: ${errorMessage}\n\nPlease try again.`);
     } finally {
-      // Clean up
-      if (root) {
-        try {
-          root.unmount();
-        } catch (e) {
-          PDFLoggerService.warn('Error unmounting React root:', e);
-        }
-      }
-      if (exportContainer && exportContainer.parentNode) {
-        try {
-          document.body.removeChild(exportContainer);
-        } catch (e) {
-          PDFLoggerService.warn('Error removing export container:', e);
-        }
-      }
-      // Remove injected CSS
-      if (cleanupCSS) {
-        try {
-          cleanupCSS();
-        } catch (e) {
-          PDFLoggerService.warn('Error removing print CSS:', e);
-        }
-      }
       setIsExporting(false);
     }
   };
