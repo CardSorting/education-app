@@ -3,8 +3,12 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { EducationState, EducationArtifact, EducationSection, EducationModule, EducationStyleId } from '../types';
 import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
 import { generateMagazinePDF } from '../lib/pdf-service';
-import { calculateOptimalContentWidth } from '../lib/pdf/page-splitter';
+import { calculateOptimalContentWidth, calculateContentConstraints } from '../lib/pdf/page-splitter';
+
+// Calculate content constraints once at module level for UI display
+const CONTENT_CONSTRAINTS = calculateContentConstraints();
 import { waitForContentReady } from '../lib/pdf/utils/rendering';
+import { injectPrintCSS } from '../lib/pdf/utils/css-injector';
 import PDFLoggerService from '../lib/pdf/services/logger';
 import type { PDFExportProgress } from '../lib/pdf/types';
 import { useMedia } from '../hooks/use-media';
@@ -445,6 +449,9 @@ export const EducationGenerator: React.FC = () => {
       ? section.content_summary 
       : currentTranscript;
     
+    // Use content constraints to prevent page cropping
+    const contentConstraints = CONTENT_CONSTRAINTS;
+    
     const courseContext = `
       Course: ${currentLayout.metadata.title}
       Subject: ${currentLayout.metadata.subject}
@@ -457,29 +464,45 @@ export const EducationGenerator: React.FC = () => {
       ${sourceMaterialForSection}
     `;
 
-    const systemPrompt = getSectionExpansionPrompt(currentStyleId, courseContext);
+    const systemPrompt = getSectionExpansionPrompt(currentStyleId, courseContext, contentConstraints);
 
-    // Generate Content - focused on this specific subsection, formatted completely for one page
+    // Generate Content - focused on this specific subsection, formatted to fit within page constraints
     const generationPrompt = section.content_summary
       ? `Transform the content for Section: "${section.title}" in Chapter: "${module.title}".
       FOCUS: This section should cover: ${section.content_summary}
-      IMPORTANT: 
+      
+      CRITICAL PAGE SIZE CONSTRAINTS:
+      - Maximum total content: ${contentConstraints.maxCharacters.toLocaleString()} characters (approximately ${contentConstraints.maxWords.toLocaleString()} words)
+      - Maximum content blocks: ${contentConstraints.maxContentBlocks} blocks
+      - Maximum paragraphs: ${contentConstraints.maxParagraphs} paragraphs
+      - ALL content MUST fit on a single page without cropping
+      
+      IMPORTANT INSTRUCTIONS: 
       - Transform ONLY the relevant portion of the Source Material that relates to this subsection.
-      - Format the COMPLETE content for this subsection - do not truncate or leave content out.
-      - Transform into structured 'theory' and 'example' blocks that will fit on a single page.
-      - Do NOT output the raw source material text verbatim.
+      - If source material is too long, intelligently summarize and condense while preserving all key concepts.
+      - Transform into structured 'theory' and 'example' blocks that fit within the character limit.
+      - Do NOT output the raw source material text verbatim - transform and condense it.
       - Do NOT include content that belongs to other subsections.
-      - Format the text completely and comprehensively using Markdown.
-      - Ensure all key concepts, examples, and explanations are included and properly formatted.
-      - The page height will adjust automatically, so format the full content completely.`
+      - Format the text completely using Markdown, but stay within the character limit.
+      - Prioritize clarity and completeness over verbosity - be concise but comprehensive.
+      - Each content block should be focused: 2-4 sentences per paragraph, max 3-4 paragraphs per block.
+      - Ensure all key concepts, examples, and explanations are included within the constraints.`
       : `Transform the content for Chapter: "${module.title}", Section: "${section.title}". 
-      IMPORTANT: 
+      
+      CRITICAL PAGE SIZE CONSTRAINTS:
+      - Maximum total content: ${contentConstraints.maxCharacters.toLocaleString()} characters (approximately ${contentConstraints.maxWords.toLocaleString()} words)
+      - Maximum content blocks: ${contentConstraints.maxContentBlocks} blocks
+      - Maximum paragraphs: ${contentConstraints.maxParagraphs} paragraphs
+      - ALL content MUST fit on a single page without cropping
+      
+      IMPORTANT INSTRUCTIONS: 
       - Transform the Source Material into structured 'theory' and 'example' blocks.
-      - Format the COMPLETE content for this subsection - ensure nothing is left out.
-      - Do NOT output the raw source material text verbatim.
-      - Format the text completely and comprehensively using Markdown.
-      - Ensure all content is properly formatted and will render completely on the page.
-      - The page height will adjust automatically, so include all relevant content.`;
+      - If source material is too long, intelligently summarize and condense while preserving all key concepts.
+      - Do NOT output the raw source material text verbatim - transform and condense it.
+      - Format the text completely using Markdown, but stay within the character limit.
+      - Prioritize clarity and completeness over verbosity - be concise but comprehensive.
+      - Each content block should be focused: 2-4 sentences per paragraph, max 3-4 paragraphs per block.
+      - Ensure all content fits within the constraints and will render completely on the page.`;
 
     // Cast to 'any' to handle the mapping between schema field 'visual_prompt' and type field 'layout_description'
     const content = await generateStructuredLayout<any>(
@@ -617,8 +640,13 @@ export const EducationGenerator: React.FC = () => {
     
     let exportContainer: HTMLElement | null = null;
     let root: any = null;
+    let cleanupCSS: (() => void) | null = null;
     
     try {
+      // Inject print-optimized CSS for PDF export
+      PDFLoggerService.info('Injecting print CSS styles...');
+      cleanupCSS = injectPrintCSS();
+      
       // Create a temporary hidden container to render all sections for export
       // Use optimal width that matches printable area for 1:1 pixel mapping
       const optimalWidth = calculateOptimalContentWidth();
@@ -718,6 +746,14 @@ export const EducationGenerator: React.FC = () => {
           document.body.removeChild(exportContainer);
         } catch (e) {
           PDFLoggerService.warn('Error removing export container:', e);
+        }
+      }
+      // Remove injected CSS
+      if (cleanupCSS) {
+        try {
+          cleanupCSS();
+        } catch (e) {
+          PDFLoggerService.warn('Error removing print CSS:', e);
         }
       }
       setIsExporting(false);
@@ -847,23 +883,27 @@ export const EducationGenerator: React.FC = () => {
                <div className="bg-white rounded-lg p-3 border border-blue-200">
                  <div className="flex items-center gap-2 mb-2">
                    <div className="w-1 h-4 bg-blue-500 rounded"></div>
-                   <span className="text-[10px] font-bold text-blue-800 uppercase">Content Formatting</span>
+                   <span className="text-[10px] font-bold text-blue-800 uppercase">Content Size Limits</span>
                  </div>
                  <div className="space-y-1.5 text-[11px] text-blue-700">
                    <div className="flex items-start gap-2">
                      <span className="text-blue-500">•</span>
-                     <span>Each subsection generates <strong>one complete page</strong></span>
+                     <span>Each subsection generates <strong>one complete page</strong> (no cropping)</span>
                    </div>
                    <div className="flex items-start gap-2">
                      <span className="text-blue-500">•</span>
-                     <span>AI formats the <strong>full content</strong> for complete rendering</span>
+                     <span>Maximum: <strong>{CONTENT_CONSTRAINTS.maxCharacters.toLocaleString()} characters</strong> (~{CONTENT_CONSTRAINTS.maxWords.toLocaleString()} words)</span>
                    </div>
                    <div className="flex items-start gap-2">
                      <span className="text-blue-500">•</span>
-                     <span>Page height adjusts automatically to fit all content</span>
+                     <span>Recommended: <strong>{CONTENT_CONSTRAINTS.maxContentBlocks} content blocks</strong> max</span>
+                   </div>
+                   <div className="flex items-start gap-2">
+                     <span className="text-blue-500">•</span>
+                     <span>AI will intelligently condense if source material exceeds limits</span>
                    </div>
                    <div className="text-[10px] text-gray-500 mt-2 pt-2 border-t border-blue-100">
-                     💡 All subsection content is formatted completely on a single page
+                     💡 Content is optimized to fit perfectly on one page without cropping
                    </div>
                  </div>
                </div>
@@ -965,10 +1005,20 @@ export const EducationGenerator: React.FC = () => {
                        <div className="mt-1 flex items-center justify-between">
                          <div className="text-[10px] text-slate-400">
                            {charCount.toLocaleString()} characters → 1 complete page
+                           {charCount > CONTENT_CONSTRAINTS.maxCharacters && (
+                             <span className="ml-2 text-amber-600 font-bold">
+                               ⚠️ Exceeds limit ({CONTENT_CONSTRAINTS.maxCharacters.toLocaleString()} max)
+                             </span>
+                           )}
+                           {charCount > 0 && charCount <= CONTENT_CONSTRAINTS.maxCharacters && (
+                             <span className="ml-2 text-green-600 font-medium">
+                               ✓ Within limits
+                             </span>
+                           )}
                          </div>
-                         {charCount > 0 && (
+                         {charCount > 0 && charCount <= CONTENT_CONSTRAINTS.maxCharacters && (
                            <span className="text-[10px] text-blue-600 font-medium">
-                             ✓ Full content will be formatted
+                             ✓ Will fit perfectly
                            </span>
                          )}
                        </div>

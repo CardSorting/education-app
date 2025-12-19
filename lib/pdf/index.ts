@@ -18,4 +18,5 @@ export * from './utils/stats';
 export * from './utils/validation';
 export * from './utils/timeout';
 export * from './utils/rendering';
+export * from './utils/css-injector';
 

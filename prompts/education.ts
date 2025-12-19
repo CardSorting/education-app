@@ -198,8 +198,25 @@ export const getEducationBlueprintSystemPrompt = (styleId: EducationStyleId): st
   );
 };
 
-export const getSectionExpansionPrompt = (styleId: EducationStyleId, context: string): string => {
+export const getSectionExpansionPrompt = (
+  styleId: EducationStyleId, 
+  context: string,
+  constraints?: { maxCharacters: number; maxWords: number; maxContentBlocks: number; maxParagraphs: number }
+): string => {
   const style = getEducationStyleById(styleId);
+  
+  const constraintInstructions = constraints 
+    ? [
+        `CRITICAL PAGE SIZE CONSTRAINTS:`,
+        `- Maximum total content: ${constraints.maxCharacters.toLocaleString()} characters (approximately ${constraints.maxWords.toLocaleString()} words)`,
+        `- Maximum content blocks: ${constraints.maxContentBlocks} blocks`,
+        `- Maximum paragraphs: ${constraints.maxParagraphs} paragraphs`,
+        `- IMPORTANT: All content MUST fit on a single page. If source material is too long, summarize and condense intelligently.`,
+        `- Prioritize clarity and completeness over verbosity. Use concise, well-structured explanations.`,
+        `- Each content block should be focused and concise (2-4 sentences per paragraph, max 3-4 paragraphs per block).`
+      ]
+    : [];
+  
   return buildSystemPrompt(
     "Academic Editor & Illustrator",
     [
@@ -207,10 +224,11 @@ export const getSectionExpansionPrompt = (styleId: EducationStyleId, context: st
       "FORMATTING IS CRITICAL: Do NOT output long walls of text. Break content into short paragraphs.",
       "STRUCTURE: Use Markdown headers (###), bold text (**bold**), and bullet lists (-) to structure the 'content'.",
       "BLOCK VARIETY: Interleave 'theory' blocks with 'example' or 'historical_context' blocks to break up the visual flow.",
-      "VISUALIZATION: Create a 'visual_prompt' describing a specific diagram/chart that simplifies a concept from the text."
+      "VISUALIZATION: Create a 'visual_prompt' describing a specific diagram/chart that simplifies a concept from the text.",
+      ...constraintInstructions
     ],
     style,
-    `CONTEXT:\n${context}\n\nBalance the density of the source material with abstract, helpful breakdowns. Keep it readable.`
+    `CONTEXT:\n${context}\n\nBalance the density of the source material with abstract, helpful breakdowns. Keep it readable.${constraints ? `\n\nREMEMBER: All content must fit within ${constraints.maxCharacters.toLocaleString()} characters total. Be concise and comprehensive.` : ''}`
   );
 };
 

@@ -1,102 +1,256 @@
-import { useRef, useEffect, useCallback } from 'react';
-import { InMemoryQueue } from '../lib/queue/QueueService';
+/**
+ * useSectionQueue Hook
+ * 
+ * Production-grade hook for managing section generation tasks with queue system.
+ * Prevents race conditions, handles errors gracefully, and provides comprehensive observability.
+ */
 
-export interface SectionGenerationTask {
-  moduleIndex: number;
-  sectionIndex: number;
-  sectionKey: string;
+import { useRef, useEffect, useCallback, useMemo } from 'react';
+import { InMemoryQueue } from '../lib/queue/QueueService';
+import type { QueueStatus } from '../lib/queue/types';
+
+// Re-export types for public API
+export type { SectionGenerationTask } from './use-section-queue.types';
+
+import type { SectionGenerationTask } from './use-section-queue.types';
+
+export interface SectionContentData {
+  uniqueContentBlocks: any[];
+  activities: any[];
+  visual_prompt: string;
+  figure_caption: string;
+  visualPrompt: string;
+  styleModifier: string;
 }
 
 export interface UseSectionQueueOptions {
-  onContentGenerated: (mIdx: number, sIdx: number, content: any) => Promise<void>;
+  /** Called when content generation completes successfully */
+  onContentGenerated: (mIdx: number, sIdx: number, content: SectionContentData) => Promise<void>;
+  /** Called when visual generation completes successfully */
   onVisualGenerated: (mIdx: number, sIdx: number, imageUrl: string) => void;
+  /** Called when generation fails */
   onError: (mIdx: number, sIdx: number, error: Error) => void;
+  /** Called when generation starts (optional) */
   onGenerationStart?: (mIdx: number, sIdx: number) => void;
+  /** Called when generation completes (optional) */
   onGenerationComplete?: (mIdx: number, sIdx: number) => void;
+  /** Called when queue status changes (optional, for observability) */
+  onStatusChange?: (status: QueueStatus) => void;
+}
+
+interface VisualGenerationTask {
+  mIdx: number;
+  sIdx: number;
+  prompt: string;
+  styleModifier: string;
 }
 
 /**
  * Hook to manage section generation tasks using a queue system
  * Prevents race conditions by ensuring only one section generates at a time
+ * 
+ * @param options Configuration and callbacks
+ * @returns Queue management functions
  */
 export function useSectionQueue(options: UseSectionQueueOptions) {
-  const { 
-    onContentGenerated, 
-    onVisualGenerated, 
-    onError, 
+  const {
+    onContentGenerated,
+    onVisualGenerated,
+    onError,
     onGenerationStart,
-    onGenerationComplete 
+    onGenerationComplete,
+    onStatusChange,
   } = options;
 
   // Content generation queue - one at a time to prevent race conditions
   const contentQueueRef = useRef<InMemoryQueue<SectionGenerationTask> | null>(null);
   
   // Visual generation queue - can run concurrently (2 at a time)
-  const visualQueueRef = useRef<InMemoryQueue<{ mIdx: number; sIdx: number; prompt: string; styleModifier: string }> | null>(null);
+  const visualQueueRef = useRef<InMemoryQueue<VisualGenerationTask> | null>(null);
 
-  // Track which sections are currently being processed
+  // Track which sections are currently being processed (for fast lookups)
   const activeGenerationsRef = useRef<Set<string>>(new Set());
   
   // Track completed sections to prevent duplicates
   const completedSectionsRef = useRef<Set<string>>(new Set());
 
-  // Initialize queues
+  // Store handlers to avoid recreating queues unnecessarily
+  const contentHandlerRef = useRef<((task: SectionGenerationTask) => Promise<SectionContentData>) | null>(null);
+  const visualHandlerRef = useRef<((mIdx: number, sIdx: number, prompt: string, styleModifier: string) => Promise<string>) | null>(null);
+
+  // Initialize queues with proper handlers
   useEffect(() => {
     // Content generation queue - sequential processing (concurrency: 1)
-    if (!contentQueueRef.current) {
-      const contentHandler = async (task: SectionGenerationTask, taskId: string) => {
-        const { moduleIndex: mIdx, sectionIndex: sIdx, sectionKey } = task;
-        
-        try {
-          activeGenerationsRef.current.add(sectionKey);
-          onGenerationStart?.(mIdx, sIdx);
-          
-          // This will be provided by the component
-          // For now, we just mark that generation is happening
-        } catch (error) {
-          activeGenerationsRef.current.delete(sectionKey);
-          throw error;
-        }
-      };
+    const contentHandler = async (task: SectionGenerationTask, taskId: string, signal?: AbortSignal) => {
+      const { moduleIndex: mIdx, sectionIndex: sIdx, sectionKey } = task;
+      
+      // Check if cancelled
+      if (signal?.aborted) {
+        throw new Error('Task cancelled');
+      }
 
+      try {
+        activeGenerationsRef.current.add(sectionKey);
+        onGenerationStart?.(mIdx, sIdx);
+
+        // Call the actual content generation handler if set
+        if (!contentHandlerRef.current) {
+          throw new Error('Content handler not set');
+        }
+
+        const result = await contentHandlerRef.current(task);
+        
+        // Check cancellation again after async operation
+        if (signal?.aborted) {
+          throw new Error('Task cancelled');
+        }
+
+        await onContentGenerated(mIdx, sIdx, result);
+        
+        // Mark as completed
+        completedSectionsRef.current.add(sectionKey);
+        activeGenerationsRef.current.delete(sectionKey);
+        onGenerationComplete?.(mIdx, sIdx);
+        
+      } catch (error) {
+        activeGenerationsRef.current.delete(sectionKey);
+        
+        // Don't report cancellation as an error
+        if (signal?.aborted || (error instanceof Error && error.message === 'Task cancelled')) {
+          return; // Silently handle cancellation
+        }
+
+        const err = error instanceof Error ? error : new Error(String(error));
+        onError(mIdx, sIdx, err);
+        throw error;
+      }
+    };
+
+    if (!contentQueueRef.current) {
       contentQueueRef.current = new InMemoryQueue<SectionGenerationTask>(contentHandler, {
         concurrency: 1, // Only one section at a time
         maxRetries: 2,
         retryDelay: 1000,
-        maxQueueSize: 100
+        maxQueueSize: 100,
+        timeout: 120000, // 2 minutes timeout for content generation
+        retryJitter: 0.1,
       });
 
-      // Set up event listeners
-      contentQueueRef.current.on('taskCompleted', (taskId) => {
-        console.log(`[useSectionQueue] Content generation task completed: ${taskId}`);
+      // Set up event listeners for observability
+      contentQueueRef.current.on('taskCompleted', (taskId, duration) => {
+        console.log(`[useSectionQueue] Content generation task completed: ${taskId} (${duration}ms)`);
+        updateStatus();
       });
 
       contentQueueRef.current.on('taskFailed', (taskId, error) => {
         console.error(`[useSectionQueue] Content generation task failed: ${taskId}`, error);
+        updateStatus();
+      });
+
+      contentQueueRef.current.on('taskRetried', (taskId, error, attempt) => {
+        console.warn(`[useSectionQueue] Content generation task retried: ${taskId} (attempt ${attempt})`, error);
+        updateStatus();
       });
     }
 
     // Visual generation queue - can process 2 at a time
-    if (!visualQueueRef.current) {
-      const visualHandler = async (task: { mIdx: number; sIdx: number; prompt: string; styleModifier: string }, taskId: string) => {
-        // This will be provided by the component's visual generation function
-        // The actual implementation will be passed via setVisualHandler
-      };
+    const visualHandler = async (task: VisualGenerationTask, taskId: string, signal?: AbortSignal) => {
+      const { mIdx, sIdx, prompt, styleModifier } = task;
 
-      visualQueueRef.current = new InMemoryQueue<{ mIdx: number; sIdx: number; prompt: string; styleModifier: string }>(visualHandler, {
+      // Check if cancelled
+      if (signal?.aborted) {
+        return; // Silently handle cancellation for visuals
+      }
+
+      try {
+        // Call the actual visual generation handler if set
+        if (!visualHandlerRef.current) {
+          console.warn(`[useSectionQueue] Visual handler not set for ${mIdx}-${sIdx}`);
+          return;
+        }
+
+        const imageUrl = await visualHandlerRef.current(mIdx, sIdx, prompt, styleModifier);
+        
+        // Check cancellation again
+        if (signal?.aborted) {
+          return;
+        }
+
+        onVisualGenerated(mIdx, sIdx, imageUrl);
+      } catch (error) {
+        // Visual failures are non-blocking, so we don't throw
+        console.error(`[useSectionQueue] Visual generation failed for ${mIdx}-${sIdx}:`, error);
+        
+        // Still notify error handler for visibility
+        const err = error instanceof Error ? error : new Error(String(error));
+        onError(mIdx, sIdx, err);
+      }
+    };
+
+    if (!visualQueueRef.current) {
+      visualQueueRef.current = new InMemoryQueue<VisualGenerationTask>(visualHandler, {
         concurrency: 2, // Can generate 2 visuals concurrently
         maxRetries: 2,
         retryDelay: 2000,
-        maxQueueSize: 50
+        maxQueueSize: 50,
+        timeout: 180000, // 3 minutes timeout for visual generation
+        retryJitter: 0.1,
+      });
+
+      visualQueueRef.current.on('taskCompleted', (taskId, duration) => {
+        console.log(`[useSectionQueue] Visual generation task completed: ${taskId} (${duration}ms)`);
+        updateStatus();
+      });
+
+      visualQueueRef.current.on('taskFailed', (taskId, error) => {
+        console.error(`[useSectionQueue] Visual generation task failed: ${taskId}`, error);
+        updateStatus();
       });
     }
 
+    // Status update helper
+    const updateStatus = () => {
+      if (onStatusChange) {
+        const contentStatus = contentQueueRef.current?.getStatus();
+        const visualStatus = visualQueueRef.current?.getStatus();
+        
+        if (contentStatus && visualStatus) {
+          // Combine metrics for comprehensive view
+          onStatusChange({
+            queued: contentStatus.queued + visualStatus.queued,
+            active: contentStatus.active + visualStatus.active,
+            isShuttingDown: contentStatus.isShuttingDown || visualStatus.isShuttingDown,
+            metrics: {
+              totalTasks: contentStatus.metrics.totalTasks + visualStatus.metrics.totalTasks,
+              completedTasks: contentStatus.metrics.completedTasks + visualStatus.metrics.completedTasks,
+              failedTasks: contentStatus.metrics.failedTasks + visualStatus.metrics.failedTasks,
+              retriedTasks: contentStatus.metrics.retriedTasks + visualStatus.metrics.retriedTasks,
+              averageTaskDuration: (contentStatus.metrics.averageTaskDuration + visualStatus.metrics.averageTaskDuration) / 2,
+              currentThroughput: contentStatus.metrics.currentThroughput + visualStatus.metrics.currentThroughput,
+            },
+          });
+        }
+      }
+    };
+
     // Cleanup on unmount
     return () => {
-      contentQueueRef.current?.shutdown();
-      visualQueueRef.current?.shutdown();
+      // Save references and clear refs immediately to prevent new code from using shutting-down queues
+      const oldContentQueue = contentQueueRef.current;
+      const oldVisualQueue = visualQueueRef.current;
+      contentQueueRef.current = null;
+      visualQueueRef.current = null;
+
+      // Shutdown old queues
+      const contentShutdown = oldContentQueue?.shutdown();
+      const visualShutdown = oldVisualQueue?.shutdown();
+
+      // Wait for graceful shutdown
+      Promise.all([contentShutdown, visualShutdown]).catch((error) => {
+        console.error('[useSectionQueue] Error during shutdown:', error);
+      });
     };
-  }, [onGenerationStart]);
+  }, [onContentGenerated, onVisualGenerated, onError, onGenerationStart, onGenerationComplete, onStatusChange]);
 
   /**
    * Queue a section for content generation
@@ -125,8 +279,13 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
       return false;
     }
 
+    if (!contentQueueRef.current) {
+      console.warn(`[useSectionQueue] Queue not initialized, cannot queue section ${sectionKey}`);
+      return false;
+    }
+
     try {
-      contentQueueRef.current?.add({
+      contentQueueRef.current.add({
         moduleIndex: mIdx,
         sectionIndex: sIdx,
         sectionKey
@@ -141,60 +300,25 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
 
   /**
    * Set the actual content generation handler
+   * This should be called once when the component mounts with the actual generation logic
    */
-  const setContentHandler = useCallback((handler: (task: SectionGenerationTask) => Promise<any>) => {
-    if (!contentQueueRef.current) return;
-
-    // Create a new queue with the actual handler
-    const newHandler = async (task: SectionGenerationTask, taskId: string) => {
-      const { moduleIndex: mIdx, sectionIndex: sIdx, sectionKey } = task;
-      
-      try {
-        activeGenerationsRef.current.add(sectionKey);
-        onGenerationStart?.(mIdx, sIdx);
-        
-        const result = await handler(task);
-        
-        await onContentGenerated(mIdx, sIdx, result);
-        
-        // Mark as completed
-        completedSectionsRef.current.add(sectionKey);
-        activeGenerationsRef.current.delete(sectionKey);
-        onGenerationComplete?.(mIdx, sIdx);
-        
-      } catch (error) {
-        activeGenerationsRef.current.delete(sectionKey);
-        const err = error instanceof Error ? error : new Error(String(error));
-        onError(mIdx, sIdx, err);
-        throw error;
-      }
-    };
-
-    const oldQueue = contentQueueRef.current;
-    contentQueueRef.current = new InMemoryQueue<SectionGenerationTask>(newHandler, {
-      concurrency: 1,
-      maxRetries: 2,
-      retryDelay: 1000,
-      maxQueueSize: 100
-    });
-
-    // Preserve event listeners
-    contentQueueRef.current.on('taskCompleted', (taskId) => {
-      console.log(`[useSectionQueue] Content generation task completed: ${taskId}`);
-    });
-    contentQueueRef.current.on('taskFailed', (taskId, error) => {
-      console.error(`[useSectionQueue] Content generation task failed: ${taskId}`, error);
-    });
-
-    oldQueue.shutdown();
-  }, [onContentGenerated, onError, onGenerationStart, onGenerationComplete]);
+  const setContentHandler = useCallback((handler: (task: SectionGenerationTask) => Promise<SectionContentData>) => {
+    contentHandlerRef.current = handler;
+    // Queue is already initialized with the wrapper handler
+    // The wrapper will call this handler when tasks are processed
+  }, []);
 
   /**
    * Queue a visual generation
    */
   const queueVisualGeneration = useCallback((mIdx: number, sIdx: number, prompt: string, styleModifier: string): boolean => {
+    if (!visualQueueRef.current) {
+      console.warn(`[useSectionQueue] Visual queue not initialized, cannot queue visual ${mIdx}-${sIdx}`);
+      return false;
+    }
+
     try {
-      visualQueueRef.current?.add({ mIdx, sIdx, prompt, styleModifier });
+      visualQueueRef.current.add({ mIdx, sIdx, prompt, styleModifier });
       console.log(`[useSectionQueue] Queued visual generation: ${mIdx}-${sIdx}`);
       return true;
     } catch (error) {
@@ -205,30 +329,39 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
 
   /**
    * Set the visual generation handler
+   * This should be called once when the component mounts with the actual generation logic
    */
   const setVisualHandler = useCallback((handler: (mIdx: number, sIdx: number, prompt: string, styleModifier: string) => Promise<string>) => {
-    if (!visualQueueRef.current) return;
+    visualHandlerRef.current = handler;
+    // Queue is already initialized with the wrapper handler
+    // The wrapper will call this handler when tasks are processed
+  }, []);
 
-    const newHandler = async (task: { mIdx: number; sIdx: number; prompt: string; styleModifier: string }, taskId: string) => {
-      try {
-        const imageUrl = await handler(task.mIdx, task.sIdx, task.prompt, task.styleModifier);
-        onVisualGenerated(task.mIdx, task.sIdx, imageUrl);
-      } catch (error) {
-        console.error(`[useSectionQueue] Visual generation failed for ${task.mIdx}-${task.sIdx}:`, error);
-        // Visual failures are non-blocking, so we don't throw
-      }
-    };
+  /**
+   * Cancel a section generation task
+   */
+  const cancelSectionGeneration = useCallback((mIdx: number, sIdx: number): boolean => {
+    const sectionKey = `${mIdx}-${sIdx}`;
+    
+    // Try to find and cancel the task
+    const cancelled = contentQueueRef.current?.hasTask(task => 
+      task.moduleIndex === mIdx && task.sectionIndex === sIdx
+    );
 
-    const oldQueue = visualQueueRef.current;
-    visualQueueRef.current = new InMemoryQueue<{ mIdx: number; sIdx: number; prompt: string; styleModifier: string }>(newHandler, {
-      concurrency: 2,
-      maxRetries: 2,
-      retryDelay: 2000,
-      maxQueueSize: 50
-    });
+    if (cancelled && contentQueueRef.current) {
+      // Find the task ID
+      const status = contentQueueRef.current.getStatus();
+      // Note: We'd need to expose a method to cancel by predicate or store task IDs
+      // For now, we'll use removeTask
+      contentQueueRef.current.removeTask(task => 
+        task.moduleIndex === mIdx && task.sectionIndex === sIdx
+      );
+      activeGenerationsRef.current.delete(sectionKey);
+      return true;
+    }
 
-    oldQueue.shutdown();
-  }, [onVisualGenerated]);
+    return false;
+  }, []);
 
   /**
    * Mark a section as completed (when content already exists)
@@ -258,24 +391,61 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
   }, []);
 
   /**
-   * Get queue status
+   * Get comprehensive queue status
    */
-  const getQueueStatus = useCallback(() => {
+  const getQueueStatus = useCallback((): { content: QueueStatus; visual: QueueStatus } | null => {
+    const contentStatus = contentQueueRef.current?.getStatus();
+    const visualStatus = visualQueueRef.current?.getStatus();
+    
+    if (!contentStatus || !visualStatus) {
+      return null;
+    }
+
     return {
-      content: contentQueueRef.current?.getStatus() ?? { queued: 0, active: 0, isShuttingDown: false },
-      visual: visualQueueRef.current?.getStatus() ?? { queued: 0, active: 0, isShuttingDown: false }
+      content: contentStatus,
+      visual: visualStatus,
     };
   }, []);
 
-  return {
+  /**
+   * Reset completed sections (useful for regeneration)
+   */
+  const resetCompletedSection = useCallback((mIdx: number, sIdx: number) => {
+    const sectionKey = `${mIdx}-${sIdx}`;
+    completedSectionsRef.current.delete(sectionKey);
+  }, []);
+
+  /**
+   * Clear all completed sections
+   */
+  const clearCompletedSections = useCallback(() => {
+    completedSectionsRef.current.clear();
+  }, []);
+
+  // Memoize return value to prevent unnecessary re-renders
+  return useMemo(() => ({
     queueSectionGeneration,
     queueVisualGeneration,
     setContentHandler,
     setVisualHandler,
+    cancelSectionGeneration,
     markSectionCompleted,
+    resetCompletedSection,
+    clearCompletedSections,
     isProcessing,
     isCompleted,
-    getQueueStatus
-  };
+    getQueueStatus,
+  }), [
+    queueSectionGeneration,
+    queueVisualGeneration,
+    setContentHandler,
+    setVisualHandler,
+    cancelSectionGeneration,
+    markSectionCompleted,
+    resetCompletedSection,
+    clearCompletedSections,
+    isProcessing,
+    isCompleted,
+    getQueueStatus,
+  ]);
 }
-
