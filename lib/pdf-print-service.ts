@@ -23,6 +23,8 @@ export interface PrintExportOptions {
   maxRetries?: number; // Max retries for failed sections (default: 1)
   batchSize?: number; // Number of sections to render in parallel (default: 1, sequential)
   enableCancellation?: boolean; // Allow cancellation during export
+  onSectionComplete?: (sectionTitle: string, success: boolean, error?: string) => void; // Callback for each section
+  onValidationComplete?: (stats: { total: number; valid: number; invalid: number }) => void; // Validation stats
 }
 
 export interface PrintExportProgress {
@@ -50,6 +52,13 @@ export class PrintPDFService {
   private isCleanedUp: boolean = false;
   private isCancelled: boolean = false;
   private abortController: AbortController | null = null;
+  
+  // Memory and performance management
+  private readonly MAX_DOM_NODES = 50000; // Limit DOM nodes to prevent crashes
+  private readonly MAX_MEMORY_MB = 200; // Warn if memory usage exceeds this
+  private readonly CHUNK_DELAY_MS = 100; // Delay between rendering chunks
+  private readonly RENDER_CHUNK_SIZE = 5; // Render 5 sections, then pause
+  private readonly GC_HINT_INTERVAL = 10; // Suggest GC every N sections
 
   /**
    * Cancels the current export operation
@@ -102,7 +111,9 @@ export class PrintPDFService {
       renderSection,
       maxRetries = 1,
       batchSize = 1,
-      enableCancellation = false
+      enableCancellation = false,
+      onSectionComplete,
+      onValidationComplete
     } = options;
 
     const totalSections = sections.length;
@@ -129,7 +140,8 @@ export class PrintPDFService {
           renderSection,
           onProgress,
           maxRetries,
-          batchSize
+          batchSize,
+          onSectionComplete
         );
       }
 
@@ -146,11 +158,23 @@ export class PrintPDFService {
       // Wait for content to render (images, etc.)
       await this.waitForContentReady();
 
+      // Allow browser to process and render
+      await this.waitForNextFrame();
+
       // Additional wait to ensure React has fully rendered all content
       await new Promise(resolve => {
-        const timeout = setTimeout(resolve, 500);
+        const timeout = setTimeout(resolve, 300);
         this.renderTimeouts.push(timeout);
       });
+
+      // Final memory check before print
+      const finalMemoryCheck = this.checkMemoryUsage();
+      if (finalMemoryCheck && finalMemoryCheck.percentage > 90) {
+        console.warn(`[PDF Export] Very high memory usage before print: ${Math.round(finalMemoryCheck.percentage)}%`);
+        this.suggestGarbageCollection();
+        // Wait a bit more for GC to potentially run
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
 
       // Check for cancellation again
       if (this.isCancelled) {
@@ -176,32 +200,60 @@ export class PrintPDFService {
       // Check each page has content blocks
       let hasValidContent = false;
       let pagesWithContent = 0;
+      let pagesWithoutContent = 0;
       let totalContentBlocks = 0;
+      const pageStats: Array<{ title: string; valid: boolean; blockCount: number }> = [];
       
       educationPages.forEach((page) => {
+        const sectionTitle = page.getAttribute('data-section-title') || 'Unknown';
         const contentBlocks = page.querySelectorAll('[data-block-type]');
         const textContent = page.textContent?.trim() || '';
         const hasBlocks = contentBlocks.length > 0;
         const hasText = textContent.length > 50;
+        const isValid = hasBlocks || hasText;
         
-        if (hasBlocks || hasText) {
+        pageStats.push({
+          title: sectionTitle,
+          valid: isValid,
+          blockCount: contentBlocks.length
+        });
+        
+        if (isValid) {
           hasValidContent = true;
           pagesWithContent++;
           totalContentBlocks += contentBlocks.length;
+        } else {
+          pagesWithoutContent++;
         }
       });
+      
+      // Report validation stats
+      if (onValidationComplete) {
+        onValidationComplete({
+          total: educationPages.length,
+          valid: pagesWithContent,
+          invalid: pagesWithoutContent
+        });
+      }
       
       if (!hasValidContent) {
         throw new Error('No content found in any pages. Please ensure sections have content before exporting.');
       }
 
       // Warn if some pages are missing content
-      if (pagesWithContent < educationPages.length) {
-        const missingCount = educationPages.length - pagesWithContent;
-        console.warn(`[PDF Export] ${missingCount} page(s) may be missing content`);
+      if (pagesWithoutContent > 0) {
+        console.warn(`[PDF Export] ${pagesWithoutContent} page(s) may be missing content:`, 
+          pageStats.filter(s => !s.valid).map(s => s.title).join(', '));
       }
 
       console.log(`[PDF Export] Successfully rendered ${pagesWithContent}/${educationPages.length} pages with ${totalContentBlocks} content blocks`);
+      
+      // Log page-by-page stats
+      pageStats.forEach(stat => {
+        if (!stat.valid) {
+          console.warn(`[PDF Export] Page "${stat.title}": ${stat.blockCount} blocks, may be empty`);
+        }
+      });
 
       this.updateProgress(onProgress, {
         stage: 'validating',
@@ -1619,32 +1671,78 @@ export class PrintPDFService {
         return contentBlocks.length > 0;
       };
 
-      // Wait for images to load
-      const images = this.printContainer.querySelectorAll('img');
+      // Wait for images to load (with memory management)
+      const images = Array.from(this.printContainer.querySelectorAll('img')) as HTMLImageElement[];
       let imagesLoaded = images.length === 0; // If no images, consider them "loaded"
 
       if (images.length > 0) {
+        // Limit concurrent image loading to prevent memory spikes
+        const MAX_CONCURRENT_IMAGES = 10;
         let loadedCount = 0;
         const totalImages = images.length;
+        let activeLoads = 0;
 
         const checkImageComplete = () => {
           loadedCount++;
+          activeLoads--;
           if (loadedCount >= totalImages) {
             imagesLoaded = true;
             if (checkContentBlocks()) {
               setTimeout(resolve, 200);
             }
+          } else if (activeLoads < MAX_CONCURRENT_IMAGES) {
+            // Load next batch of images
+            loadNextBatch();
           }
         };
 
-        images.forEach((img) => {
-          if (img.complete) {
-            checkImageComplete();
-          } else {
-            img.addEventListener('load', checkImageComplete);
-            img.addEventListener('error', checkImageComplete);
+        const loadNextBatch = () => {
+          const remainingImages = images.filter((img, idx) => {
+            // Only process images that haven't been handled yet
+            return !img.hasAttribute('data-load-attempted');
+          });
+
+          for (let i = 0; i < Math.min(MAX_CONCURRENT_IMAGES - activeLoads, remainingImages.length); i++) {
+            const img = remainingImages[i];
+            if (!img) continue;
+
+            img.setAttribute('data-load-attempted', 'true');
+            activeLoads++;
+
+            if (img.complete && img.naturalWidth > 0) {
+              // Image already loaded
+              checkImageComplete();
+            } else {
+              // Set loading="lazy" to help browser manage memory
+              if (!img.loading) {
+                img.loading = 'lazy';
+              }
+
+              const onLoad = () => {
+                img.removeEventListener('load', onLoad);
+                img.removeEventListener('error', onError);
+                checkImageComplete();
+              };
+
+              const onError = () => {
+                img.removeEventListener('load', onLoad);
+                img.removeEventListener('error', onError);
+                checkImageComplete();
+              };
+
+              img.addEventListener('load', onLoad, { once: true });
+              img.addEventListener('error', onError, { once: true });
+
+              // Force load if src is set but not loading
+              if (img.src && !img.complete) {
+                // Image will load via event listeners
+              }
+            }
           }
-        });
+        };
+
+        // Start loading first batch
+        loadNextBatch();
       }
 
       // Check if content blocks are ready
@@ -1653,7 +1751,7 @@ export class PrintPDFService {
         return;
       }
 
-      // Poll for content blocks
+      // Poll for content blocks (with memory checks)
       let attempts = 0;
       const maxAttempts = 50; // 5 seconds max
       const pollInterval = setInterval(() => {
@@ -1665,6 +1763,17 @@ export class PrintPDFService {
           clearTimeout(overallTimeout);
           reject(new Error('Print container was removed during content wait'));
           return;
+        }
+
+        // Check memory every 10 attempts
+        if (attempts % 10 === 0) {
+          const memoryInfo = this.checkMemoryUsage();
+          if (memoryInfo && memoryInfo.percentage > 85) {
+            clearInterval(pollInterval);
+            clearTimeout(overallTimeout);
+            reject(new Error(`Memory usage too high (${Math.round(memoryInfo.percentage)}%) during content wait`));
+            return;
+          }
         }
         
         if (checkContentBlocks() && imagesLoaded) {
@@ -1701,6 +1810,16 @@ export class PrintPDFService {
         }
       });
       this.renderTimeouts = [];
+
+      // Cancel abort controller
+      if (this.abortController) {
+        try {
+          this.abortController.abort();
+        } catch (error) {
+          console.warn('Error aborting controller:', error);
+        }
+        this.abortController = null;
+      }
 
       // Unmount all React roots first to prevent crashes
       // Do this in reverse order to handle dependencies
@@ -1745,6 +1864,57 @@ export class PrintPDFService {
   }
 
   /**
+   * Checks current memory usage (if available)
+   */
+  private checkMemoryUsage(): { usedMB: number; limitMB: number; percentage: number } | null {
+    // @ts-ignore - performance.memory is not in all browsers
+    if (typeof performance !== 'undefined' && performance.memory) {
+      const memory = (performance as any).memory;
+      const usedMB = memory.usedJSHeapSize / 1024 / 1024;
+      const limitMB = memory.jsHeapSizeLimit / 1024 / 1024;
+      const percentage = (usedMB / limitMB) * 100;
+      return { usedMB, limitMB, percentage };
+    }
+    return null;
+  }
+
+  /**
+   * Counts DOM nodes in the print container
+   */
+  private countDOMNodes(): number {
+    if (!this.printContainer) return 0;
+    return this.printContainer.querySelectorAll('*').length;
+  }
+
+  /**
+   * Forces a garbage collection hint (browser may or may not honor it)
+   */
+  private suggestGarbageCollection(): void {
+    // Request garbage collection if available (Chrome DevTools)
+    // @ts-ignore - window.gc is only available in Chrome with --js-flags=--expose-gc
+    if (typeof window !== 'undefined' && (window as any).gc) {
+      try {
+        (window as any).gc();
+      } catch (e) {
+        // Ignore - GC not available
+      }
+    }
+  }
+
+  /**
+   * Waits for next animation frame to prevent blocking
+   */
+  private async waitForNextFrame(): Promise<void> {
+    return new Promise<void>(resolve => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          resolve(); // Double RAF for better timing
+        });
+      });
+    });
+  }
+
+  /**
    * Validates pre-flight checks before starting export
    */
   private validatePreFlightChecks(
@@ -1755,6 +1925,10 @@ export class PrintPDFService {
     // Check for very large documents
     if (sections.length > 100) {
       console.warn(`[PDF Export] Large document detected: ${sections.length} sections. Export may take longer.`);
+      // Suggest splitting for very large documents
+      if (sections.length > 200) {
+        throw new Error(`Document is too large (${sections.length} sections). Please split into smaller documents (recommended: < 100 sections per export) to prevent browser crashes.`);
+      }
     }
 
     // Check total content blocks
@@ -1770,6 +1944,17 @@ export class PrintPDFService {
     const estimatedMemoryMB = (totalBlocks * 0.5) + (sections.length * 0.1);
     if (estimatedMemoryMB > 50) {
       console.warn(`[PDF Export] Estimated memory usage: ~${Math.round(estimatedMemoryMB)}MB. Ensure sufficient memory.`);
+    }
+
+    // Check current memory usage
+    const memoryInfo = this.checkMemoryUsage();
+    if (memoryInfo) {
+      if (memoryInfo.percentage > 80) {
+        throw new Error(`Memory usage is too high (${Math.round(memoryInfo.percentage)}%). Please close other tabs and try again.`);
+      }
+      if (memoryInfo.percentage > 60) {
+        console.warn(`[PDF Export] High memory usage detected: ${Math.round(memoryInfo.percentage)}% (${Math.round(memoryInfo.usedMB)}MB/${Math.round(memoryInfo.limitMB)}MB)`);
+      }
     }
 
     // Validate sections have required data
@@ -1800,7 +1985,8 @@ export class PrintPDFService {
     renderSection: NonNullable<PrintExportOptions['renderSection']>,
     onProgress: PrintExportOptions['onProgress'],
     maxRetries: number,
-    batchSize: number
+    batchSize: number,
+    onSectionComplete?: PrintExportOptions['onSectionComplete']
   ): Promise<void> {
     const startTime = performance.now();
     const totalSections = sections.length;
@@ -1813,21 +1999,57 @@ export class PrintPDFService {
       message: `Rendering ${totalSections} section${totalSections > 1 ? 's' : ''}...`,
     }, { current: 0, total: totalSections, percentage: 5 });
 
-    // Process sections in batches
+    // Process sections in chunks to prevent browser crashes
+    let renderedCount = 0;
     for (let batchStart = 0; batchStart < sections.length; batchStart += batchSize) {
       // Check for cancellation
       if (this.isCancelled) {
         throw new Error('Export was cancelled');
       }
 
+      // Check memory and DOM size periodically
+      if (renderedCount > 0 && renderedCount % this.GC_HINT_INTERVAL === 0) {
+        await this.waitForNextFrame(); // Allow browser to breathe
+        
+        // Check DOM node count
+        const nodeCount = this.countDOMNodes();
+        if (nodeCount > this.MAX_DOM_NODES) {
+          console.warn(`[PDF Export] High DOM node count: ${nodeCount}. Consider reducing document size.`);
+        }
+
+        // Check memory usage
+        const memoryInfo = this.checkMemoryUsage();
+        if (memoryInfo) {
+          if (memoryInfo.percentage > 85) {
+            throw new Error(`Memory usage too high (${Math.round(memoryInfo.percentage)}%). Export stopped to prevent browser crash.`);
+          }
+          if (memoryInfo.percentage > 70) {
+            console.warn(`[PDF Export] High memory usage: ${Math.round(memoryInfo.percentage)}%`);
+            this.suggestGarbageCollection();
+          }
+        }
+
+        // Suggest GC every N sections
+        if (renderedCount % (this.GC_HINT_INTERVAL * 2) === 0) {
+          this.suggestGarbageCollection();
+        }
+      }
+
+      // Render in smaller chunks with delays to prevent browser lockup
       const batchEnd = Math.min(batchStart + batchSize, sections.length);
       const batch = sections.slice(batchStart, batchEnd);
       const batchContainers = sectionContainers.slice(batchStart, batchEnd);
 
-        // Render batch (sequentially if batchSize is 1, or in parallel if > 1)
-        const batchPromises = batch.map(async ({ module, section }, batchIndex) => {
-          const globalIndex = batchStart + batchIndex;
-          const container = batchContainers[batchIndex];
+      // Process batch in smaller chunks
+      for (let chunkStart = 0; chunkStart < batch.length; chunkStart += this.RENDER_CHUNK_SIZE) {
+        const chunkEnd = Math.min(chunkStart + this.RENDER_CHUNK_SIZE, batch.length);
+        const chunk = batch.slice(chunkStart, chunkEnd);
+        const chunkContainers = batchContainers.slice(chunkStart, chunkEnd);
+
+        // Render chunk (sequentially for stability)
+        const chunkPromises = chunk.map(async ({ module, section }, chunkIndex) => {
+          const globalIndex = batchStart + chunkStart + chunkIndex;
+          const container = chunkContainers[chunkIndex];
           const sectionStartTime = performance.now();
 
           if (!container) {
@@ -1874,9 +2096,12 @@ export class PrintPDFService {
             // Force a reflow to ensure React has rendered
             void container.offsetHeight;
 
-            // Wait a bit more for React to fully render
+            // Wait for next frame to allow browser to process
+            await this.waitForNextFrame();
+            
+            // Additional small delay for React to fully render
             await new Promise(resolve => {
-              const timeout = setTimeout(resolve, 200);
+              const timeout = setTimeout(resolve, 100);
               this.renderTimeouts.push(timeout);
             });
 
@@ -1889,6 +2114,11 @@ export class PrintPDFService {
               stage: 'rendering',
               message: `Rendered ${successfulRenders}/${totalSections} sections...`,
             }, { current: successfulRenders, total: totalSections, percentage });
+
+            // Notify section completion
+            if (onSectionComplete) {
+              onSectionComplete(section.title, true);
+            }
 
             // Log slow renders
             if (renderTime > 5000) {
@@ -1917,6 +2147,11 @@ export class PrintPDFService {
                 section,
                 error: errorMessage
               });
+
+              // Notify section failure
+              if (onSectionComplete) {
+                onSectionComplete(section.title, false, errorMessage);
+              }
             }
           }
         }
@@ -1924,13 +2159,25 @@ export class PrintPDFService {
         return null;
       });
 
-      // Wait for batch to complete
-      await Promise.all(batchPromises);
+        // Wait for chunk to complete
+        await Promise.all(chunkPromises);
+        renderedCount += chunk.length;
 
-      // Small delay between batches to prevent overwhelming the browser
+        // Delay between chunks to prevent browser lockup
+        if (chunkEnd < batch.length || batchEnd < sections.length) {
+          await this.waitForNextFrame();
+          await new Promise(resolve => {
+            const timeout = setTimeout(resolve, this.CHUNK_DELAY_MS);
+            this.renderTimeouts.push(timeout);
+          });
+        }
+      }
+
+      // Longer delay between batches
       if (batchEnd < sections.length) {
+        await this.waitForNextFrame();
         await new Promise(resolve => {
-          const timeout = setTimeout(resolve, 100);
+          const timeout = setTimeout(resolve, this.CHUNK_DELAY_MS * 2);
           this.renderTimeouts.push(timeout);
         });
       }

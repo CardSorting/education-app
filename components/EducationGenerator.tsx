@@ -83,6 +83,19 @@ export const EducationGenerator: React.FC = () => {
   });
 
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{
+    message: string;
+    percentage: number;
+    current: number;
+    total: number;
+    stage?: string;
+  } | null>(null);
+  const [exportStats, setExportStats] = useState<{
+    startTime: number;
+    endTime?: number;
+    sectionsRendered: number;
+    errors: number;
+  } | null>(null);
   
   // JSON Import Modal State
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -922,13 +935,98 @@ export const EducationGenerator: React.FC = () => {
         throw new Error('No sections with content found to export. Please generate some content first.');
       }
 
+      // Validate sections before export
+      const validationResults = allSections.map(({ section, module }) => {
+        const issues: string[] = [];
+        
+        if (!section.title) {
+          issues.push('Missing title');
+        }
+        if (!section.content_blocks || section.content_blocks.length === 0) {
+          issues.push('No content blocks');
+        } else {
+          const emptyBlocks = section.content_blocks.filter(block => !block.content || block.content.trim().length === 0);
+          if (emptyBlocks.length > 0) {
+            issues.push(`${emptyBlocks.length} empty content block(s)`);
+          }
+        }
+        if (!module.title) {
+          issues.push('Module missing title');
+        }
+
+        return { section, module, issues };
+      });
+
+      const sectionsWithIssues = validationResults.filter(r => r.issues.length > 0);
+      if (sectionsWithIssues.length > 0) {
+        const issueCount = sectionsWithIssues.length;
+        const proceed = confirm(
+          `Found ${issueCount} section(s) with potential issues:\n\n` +
+          sectionsWithIssues.slice(0, 5).map(({ section, issues }) => 
+            `• "${section.title}": ${issues.join(', ')}`
+          ).join('\n') +
+          (sectionsWithIssues.length > 5 ? `\n... and ${sectionsWithIssues.length - 5} more` : '') +
+          `\n\nThese sections may not export correctly. Continue anyway?`
+        );
+        if (!proceed) {
+          setIsExporting(false);
+          return;
+        }
+      }
+
       console.log(`[PDF Export] Starting export of ${allSections.length} section(s)`);
+      
+      // Calculate estimated time (rough estimate: 2-3 seconds per section)
+      const estimatedSeconds = Math.ceil(allSections.length * 2.5);
+      const estimatedMinutes = Math.floor(estimatedSeconds / 60);
+      const estimatedTimeStr = estimatedMinutes > 0 
+        ? `~${estimatedMinutes}m ${estimatedSeconds % 60}s`
+        : `~${estimatedSeconds}s`;
+      
+      setExportProgress({
+        message: `Starting export... Estimated time: ${estimatedTimeStr}`,
+        percentage: 0,
+        current: 0,
+        total: allSections.length,
+        stage: 'preparing'
+      });
+
+      // Initialize export stats
+      const exportStartTime = Date.now();
+      setExportStats({
+        startTime: exportStartTime,
+        sectionsRendered: 0,
+        errors: 0
+      });
 
       // Progress tracking callback with detailed progress
       const handleProgress = (message: string, progress?: { current: number; total: number; percentage: number }) => {
         if (progress) {
+          const stage = message.toLowerCase().includes('rendering') ? 'rendering' :
+                       message.toLowerCase().includes('validating') ? 'validating' :
+                       message.toLowerCase().includes('printing') ? 'printing' :
+                       message.toLowerCase().includes('preparing') ? 'preparing' : 'processing';
+          
+          setExportProgress({
+            message,
+            percentage: progress.percentage,
+            current: progress.current,
+            total: progress.total,
+            stage
+          });
+
+          // Update stats
+          setExportStats(prev => prev ? {
+            ...prev,
+            sectionsRendered: progress.current
+          } : null);
+
           console.log(`[PDF Export] ${progress.percentage}% - ${message} (${progress.current}/${progress.total})`);
         } else {
+          setExportProgress(prev => prev ? {
+            ...prev,
+            message
+          } : null);
           console.log('[PDF Export]', message);
         }
       };
@@ -1018,16 +1116,76 @@ export const EducationGenerator: React.FC = () => {
         }
       };
 
+      // Warn user about large exports
+      if (allSections.length > 50) {
+        const proceed = confirm(
+          `You are about to export ${allSections.length} sections. This may take several minutes and use significant memory.\n\n` +
+          `For best results with large documents:\n` +
+          `- Close other browser tabs\n` +
+          `- Ensure you have sufficient memory\n` +
+          `- Don't navigate away during export\n\n` +
+          `Continue with export?`
+        );
+        if (!proceed) {
+          setIsExporting(false);
+          return;
+        }
+      }
+
       await exportToPDFViaPrint(allSections, {
         title: state.layout.metadata.title,
         onProgress: handleProgress,
         renderSection,
         maxRetries: 2, // Retry failed sections up to 2 times
-        batchSize: 1, // Render sequentially for stability
-        enableCancellation: false // Can be enabled for future cancellation support
+        batchSize: 1, // Render sequentially for stability (prevents crashes)
+        enableCancellation: false, // Can be enabled for future cancellation support
+        onSectionComplete: (sectionTitle, success, error) => {
+          if (!success) {
+            setExportStats(prev => prev ? {
+              ...prev,
+              errors: (prev.errors || 0) + 1
+            } : null);
+            console.warn(`[PDF Export] Section "${sectionTitle}" failed:`, error);
+          }
+        },
+        onValidationComplete: (stats) => {
+          console.log(`[PDF Export] Validation complete: ${stats.valid}/${stats.total} pages valid`);
+          if (stats.invalid > 0) {
+            console.warn(`[PDF Export] ${stats.invalid} page(s) may have issues`);
+          }
+        }
       });
 
+      // Update final stats
+      const exportEndTime = Date.now();
+      const duration = ((exportEndTime - exportStartTime) / 1000).toFixed(1);
+      setExportStats(prev => prev ? {
+        ...prev,
+        endTime: exportEndTime,
+        sectionsRendered: allSections.length
+      } : null);
+
+      setExportProgress({
+        message: `Export completed successfully in ${duration}s`,
+        percentage: 100,
+        current: allSections.length,
+        total: allSections.length,
+        stage: 'complete'
+      });
+
+      // Clear progress after a delay
+      setTimeout(() => {
+        setExportProgress(null);
+        setExportStats(null);
+      }, 3000);
+
     } catch (error) {
+      // Update stats with error
+      setExportStats(prev => prev ? {
+        ...prev,
+        endTime: Date.now(),
+        errors: (prev?.errors || 0) + 1
+      } : null);
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
       console.error('[PDF Export] Failed:', errorMessage, error);
       
@@ -1596,13 +1754,56 @@ export const EducationGenerator: React.FC = () => {
              </div>
 
              <div className="p-4 border-t border-gray-100 bg-gray-50 flex flex-col gap-2">
+                {/* Export Progress Indicator */}
+                {exportProgress && (
+                  <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-medium text-blue-900">
+                        {exportProgress.stage === 'rendering' && '🔄 Rendering sections...'}
+                        {exportProgress.stage === 'validating' && '✓ Validating content...'}
+                        {exportProgress.stage === 'printing' && '🖨️ Opening print dialog...'}
+                        {exportProgress.stage === 'preparing' && '⚙️ Preparing export...'}
+                        {exportProgress.stage === 'complete' && '✅ Export complete!'}
+                        {!exportProgress.stage && 'Processing...'}
+                      </span>
+                      <span className="text-xs font-bold text-blue-700">
+                        {exportProgress.percentage}%
+                      </span>
+                    </div>
+                    <div className="w-full bg-blue-200 rounded-full h-2 mb-1">
+                      <div 
+                        className="bg-blue-600 h-2 rounded-full transition-all duration-300"
+                        style={{ width: `${exportProgress.percentage}%` }}
+                      />
+                    </div>
+                    <p className="text-xs text-blue-700 mt-1">
+                      {exportProgress.message}
+                      {exportProgress.current > 0 && exportProgress.total > 0 && (
+                        <span className="ml-2 text-blue-600">
+                          ({exportProgress.current}/{exportProgress.total} sections)
+                        </span>
+                      )}
+                    </p>
+                    {exportStats && exportStats.endTime && (
+                      <p className="text-xs text-blue-600 mt-1">
+                        Duration: {((exportStats.endTime - exportStats.startTime) / 1000).toFixed(1)}s
+                        {exportStats.errors > 0 && (
+                          <span className="ml-2 text-orange-600">
+                            • {exportStats.errors} error(s)
+                          </span>
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <Button 
                     onClick={handleExportPDF} 
                     disabled={isExporting}
                     isLoading={isExporting}
                     className="w-full text-xs h-9 bg-gray-900"
                 >
-                    <Download className="w-3 h-3" /> Export PDF
+                    <Download className="w-3 h-3" /> {isExporting ? 'Exporting...' : 'Export PDF'}
                 </Button>
                 <Button 
                     variant="outline"
