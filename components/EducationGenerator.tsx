@@ -887,7 +887,17 @@ export const EducationGenerator: React.FC = () => {
   };
 
   const handleExportPDF = async () => {
-    if (!state.layout) return;
+    // Prevent multiple simultaneous exports
+    if (isExporting) {
+      console.warn('[PDF Export] Export already in progress');
+      return;
+    }
+
+    if (!state.layout) {
+      alert('No layout available. Please generate a blueprint first.');
+      return;
+    }
+
     setIsExporting(true);
     
     try {
@@ -895,9 +905,14 @@ export const EducationGenerator: React.FC = () => {
       const allSections: Array<{ module: typeof state.layout.modules[0], section: typeof state.layout.modules[0]['sections'][0] }> = [];
       
       state.layout.modules.forEach((module) => {
+        if (!module || !module.sections) {
+          console.warn('[PDF Export] Module missing sections:', module);
+          return;
+        }
+        
         module.sections.forEach((section) => {
           // Only include sections that have content
-          if (section.content_blocks && section.content_blocks.length > 0) {
+          if (section && section.content_blocks && section.content_blocks.length > 0) {
             allSections.push({ module, section });
           }
         });
@@ -907,9 +922,15 @@ export const EducationGenerator: React.FC = () => {
         throw new Error('No sections with content found to export. Please generate some content first.');
       }
 
-      // Progress tracking callback
-      const handleProgress = (message: string) => {
-        console.log('[PDF Export]', message);
+      console.log(`[PDF Export] Starting export of ${allSections.length} section(s)`);
+
+      // Progress tracking callback with detailed progress
+      const handleProgress = (message: string, progress?: { current: number; total: number; percentage: number }) => {
+        if (progress) {
+          console.log(`[PDF Export] ${progress.percentage}% - ${message} (${progress.current}/${progress.total})`);
+        } else {
+          console.log('[PDF Export]', message);
+        }
       };
 
       // Render function for React components
@@ -918,57 +939,114 @@ export const EducationGenerator: React.FC = () => {
         module: typeof state.layout.modules[0],
         section: typeof state.layout.modules[0]['sections'][0]
       ) => {
-        const ReactDOM = await import('react-dom/client');
-        const root = ReactDOM.createRoot(container);
-        root.render(
-          React.createElement(LessonRenderer, {
-            section: section,
-            moduleTitle: module.title,
-            isLoading: false,
-            isPdfExport: true
-          })
-        );
-        
-        // Wait for React to render and verify content appears
-        await new Promise(resolve => setTimeout(resolve, 500));
-        
-        // Force a reflow
-        void container.offsetHeight;
-        
-        // Verify content blocks are rendered
-        const contentBlocks = container.querySelectorAll('[data-block-type]');
-        const contentBlocksContainer = container.querySelector('[data-section="content-blocks"]');
-        const textContent = container.textContent || '';
-        
-        console.log(`[PDF Export] Section "${section.title}":`, {
-          contentBlocksCount: contentBlocks.length,
-          expectedBlocks: section.content_blocks?.length || 0,
-          hasContentContainer: !!contentBlocksContainer,
-          textLength: textContent.length,
-          hasImage: !!container.querySelector('img')
-        });
-        
-        if (contentBlocks.length === 0 && section.content_blocks && section.content_blocks.length > 0) {
-          console.error(`[PDF Export] Section "${section.title}" has no rendered content blocks!`, {
-            expected: section.content_blocks.length,
-            found: 0,
-            containerHTML: container.innerHTML.substring(0, 500)
+        // Validate inputs
+        if (!container || !container.isConnected) {
+          throw new Error(`Container for section "${section?.title || 'unknown'}" is not valid`);
+        }
+
+        if (!section) {
+          throw new Error('Section is missing');
+        }
+
+        if (!module) {
+          throw new Error('Module is missing');
+        }
+
+        try {
+          const ReactDOM = await import('react-dom/client');
+          
+          // Verify container is still valid before creating root
+          if (!container.isConnected) {
+            throw new Error('Container was disconnected before rendering');
+          }
+
+          const root = ReactDOM.createRoot(container);
+          
+          // Verify root was created
+          if (!root) {
+            throw new Error('Failed to create React root');
+          }
+
+          root.render(
+            React.createElement(LessonRenderer, {
+              section: section,
+              moduleTitle: module.title || 'Untitled Module',
+              isLoading: false,
+              isPdfExport: true
+            })
+          );
+          
+          // Wait for React to render and verify content appears
+          await new Promise(resolve => setTimeout(resolve, 500));
+          
+          // Verify container is still connected
+          if (!container.isConnected) {
+            throw new Error('Container was disconnected during rendering');
+          }
+          
+          // Force a reflow
+          void container.offsetHeight;
+          
+          // Verify content blocks are rendered
+          const contentBlocks = container.querySelectorAll('[data-block-type]');
+          const contentBlocksContainer = container.querySelector('[data-section="content-blocks"]');
+          const textContent = container.textContent || '';
+          
+          console.log(`[PDF Export] Section "${section.title}":`, {
+            contentBlocksCount: contentBlocks.length,
+            expectedBlocks: section.content_blocks?.length || 0,
+            hasContentContainer: !!contentBlocksContainer,
+            textLength: textContent.length,
+            hasImage: !!container.querySelector('img')
           });
+          
+          if (contentBlocks.length === 0 && section.content_blocks && section.content_blocks.length > 0) {
+            console.warn(`[PDF Export] Section "${section.title}" has no rendered content blocks!`, {
+              expected: section.content_blocks.length,
+              found: 0,
+              containerHTML: container.innerHTML.substring(0, 500)
+            });
+            // Don't throw - let it continue, but log the warning
+          }
+          
+          // Return root for cleanup
+          return root;
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : 'Unknown rendering error';
+          console.error(`[PDF Export] Error rendering section "${section.title}":`, errorMessage);
+          throw new Error(`Failed to render section "${section.title}": ${errorMessage}`);
         }
       };
 
       await exportToPDFViaPrint(allSections, {
         title: state.layout.metadata.title,
         onProgress: handleProgress,
-        renderSection
+        renderSection,
+        maxRetries: 2, // Retry failed sections up to 2 times
+        batchSize: 1, // Render sequentially for stability
+        enableCancellation: false // Can be enabled for future cancellation support
       });
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
-      console.error('[PDF Export] Failed:', errorMessage);
+      console.error('[PDF Export] Failed:', errorMessage, error);
       
-      alert(`Failed to export PDF: ${errorMessage}\n\nPlease try again.`);
+      // Provide more helpful error messages
+      let userMessage = `Failed to export PDF: ${errorMessage}`;
+      
+      if (errorMessage.includes('timeout')) {
+        userMessage += '\n\nThe export took too long. Please try with fewer sections or check your internet connection.';
+      } else if (errorMessage.includes('render')) {
+        userMessage += '\n\nSome sections failed to render. Please try again or regenerate the content.';
+      } else if (errorMessage.includes('container')) {
+        userMessage += '\n\nThe page structure was modified during export. Please try again.';
+      } else {
+        userMessage += '\n\nPlease try again. If the problem persists, try refreshing the page.';
+      }
+      
+      alert(userMessage);
     } finally {
+      // Always reset exporting state, even if there was an error
       setIsExporting(false);
     }
   };

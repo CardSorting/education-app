@@ -10,7 +10,7 @@
  * Options:
  *   --project-id <id>     GCP Project ID (required)
  *   --region <region>     Deployment region (default: us-central1)
- *   --replicate-token <token>  Replicate API token
+ *   --fal-key <key>            fal.ai API key
  *   --api-key <key>       Google AI API key
  *   --skip-build          Skip Docker build/push
  *   --skip-secrets        Skip secrets setup
@@ -25,7 +25,7 @@ const args = process.argv.slice(2);
 const config = {
   projectId: null,
   region: 'us-central1',
-  replicateToken: null,
+  falKey: null,
   apiKey: null,
   skipBuild: false,
   skipSecrets: false,
@@ -39,8 +39,8 @@ for (let i = 0; i < args.length; i++) {
     case '--region':
       config.region = args[++i];
       break;
-    case '--replicate-token':
-      config.replicateToken = args[++i];
+    case '--fal-key':
+      config.falKey = args[++i];
       break;
     case '--api-key':
       config.apiKey = args[++i];
@@ -62,7 +62,7 @@ Usage:
 Options:
   --project-id <id>        GCP Project ID (required)
   --region <region>        Deployment region (default: us-central1)
-  --replicate-token <token> Replicate API token
+  --fal-key <key>          fal.ai API key
   --api-key <key>          Google AI API key
   --skip-build             Skip Docker build/push
   --skip-secrets           Skip secrets setup
@@ -70,7 +70,7 @@ Options:
 
 Examples:
   # Full setup with secrets
-  node setup-cloudrun.js --project-id my-project --replicate-token token123 --api-key key456
+  node setup-cloudrun.js --project-id my-project --fal-key key123 --api-key key456
 
   # Setup without secrets (set via env vars later)
   node setup-cloudrun.js --project-id my-project --skip-secrets
@@ -163,17 +163,17 @@ async function setup() {
   await new Promise(resolve => setTimeout(resolve, 10000));
 
   // Step 3: Setup secrets
-  if (!config.skipSecrets && (config.replicateToken || config.apiKey)) {
+  if (!config.skipSecrets && (config.falKey || config.apiKey)) {
     step(3, 8, 'Setting up secrets in Secret Manager...');
     
-    if (config.replicateToken) {
-      console.log('  Creating REPLICATE_API_TOKEN secret...');
-      const exists = execSilent(`gcloud secrets describe replicate-api-token --project=${config.projectId}`);
+    if (config.falKey) {
+      console.log('  Creating FAL_KEY secret...');
+      const exists = execSilent(`gcloud secrets describe fal-key --project=${config.projectId}`);
       if (exists) {
-        exec(`echo -n "${config.replicateToken}" | gcloud secrets versions add replicate-api-token --data-file=- --project=${config.projectId}`);
+        exec(`echo -n "${config.falKey}" | gcloud secrets versions add fal-key --data-file=- --project=${config.projectId}`);
         success('Updated existing secret');
       } else {
-        exec(`echo -n "${config.replicateToken}" | gcloud secrets create replicate-api-token --data-file=- --project=${config.projectId}`);
+        exec(`echo -n "${config.falKey}" | gcloud secrets create fal-key --data-file=- --project=${config.projectId}`);
         success('Created new secret');
       }
     }
@@ -195,8 +195,8 @@ async function setup() {
     const serviceAccount = `${projectNumber}-compute@developer.gserviceaccount.com`;
     
     console.log('  Granting service account access to secrets...');
-    if (config.replicateToken) {
-      execSilent(`gcloud secrets add-iam-policy-binding replicate-api-token --member="serviceAccount:${serviceAccount}" --role="roles/secretmanager.secretAccessor" --project=${config.projectId}`);
+    if (config.falKey) {
+      execSilent(`gcloud secrets add-iam-policy-binding fal-key --member="serviceAccount:${serviceAccount}" --role="roles/secretmanager.secretAccessor" --project=${config.projectId}`);
     }
     if (config.apiKey) {
       execSilent(`gcloud secrets add-iam-policy-binding api-key --member="serviceAccount:${serviceAccount}" --role="roles/secretmanager.secretAccessor" --project=${config.projectId}`);
@@ -241,9 +241,9 @@ async function setup() {
 
   // Add secrets if they exist
   if (!config.skipSecrets) {
-    const replicateExists = execSilent(`gcloud secrets describe replicate-api-token --project=${config.projectId}`);
-    if (replicateExists) {
-      deployCmd += ` --set-secrets REPLICATE_API_TOKEN=replicate-api-token:latest`;
+    const falKeyExists = execSilent(`gcloud secrets describe fal-key --project=${config.projectId}`);
+    if (falKeyExists) {
+      deployCmd += ` --set-secrets FAL_KEY=fal-key:latest`;
     }
     
     const apiKeyExists = execSilent(`gcloud secrets describe api-key --project=${config.projectId}`);

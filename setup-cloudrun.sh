@@ -2,7 +2,7 @@
 
 # Cloud Run Programmatic Setup Script
 # This script sets up everything needed for Cloud Run deployment
-# Usage: ./setup-cloudrun.sh [PROJECT_ID] [REGION] [REPLICATE_TOKEN] [API_KEY]
+# Usage: ./setup-cloudrun.sh [PROJECT_ID] [REGION] [FAL_KEY] [API_KEY]
 
 set -e
 
@@ -34,7 +34,7 @@ fi
 # Validate project ID
 if [ -z "$PROJECT_ID" ]; then
   echo -e "${RED}Error: PROJECT_ID not provided and no default project set.${NC}"
-  echo "Usage: ./setup-cloudrun.sh [PROJECT_ID] [REGION] [REPLICATE_TOKEN] [API_KEY]"
+  echo "Usage: ./setup-cloudrun.sh [PROJECT_ID] [REGION] [FAL_KEY] [API_KEY]"
   echo "Or set default: gcloud config set project YOUR_PROJECT_ID"
   exit 1
 fi
@@ -75,14 +75,14 @@ sleep 10
 if [ -n "$3" ] || [ -n "$4" ]; then
   echo -e "${YELLOW}[3/8] Setting up secrets in Secret Manager...${NC}"
   
-  # Create REPLICATE_API_TOKEN secret if provided
+  # Create FAL_KEY secret if provided
   if [ -n "$3" ]; then
-    echo "  Creating REPLICATE_API_TOKEN secret..."
-    if gcloud secrets describe replicate-api-token --project="$PROJECT_ID" &>/dev/null; then
-      echo -n "$3" | gcloud secrets versions add replicate-api-token --data-file=- --project="$PROJECT_ID"
+    echo "  Creating FAL_KEY secret..."
+    if gcloud secrets describe fal-key --project="$PROJECT_ID" &>/dev/null; then
+      echo -n "$3" | gcloud secrets versions add fal-key --data-file=- --project="$PROJECT_ID"
       echo -e "  ${GREEN}✓ Updated existing secret${NC}"
     else
-      echo -n "$3" | gcloud secrets create replicate-api-token --data-file=- --project="$PROJECT_ID"
+      echo -n "$3" | gcloud secrets create fal-key --data-file=- --project="$PROJECT_ID"
       echo -e "  ${GREEN}✓ Created new secret${NC}"
     fi
   fi
@@ -105,7 +105,7 @@ if [ -n "$3" ] || [ -n "$4" ]; then
   
   echo "  Granting service account access to secrets..."
   if [ -n "$3" ]; then
-    gcloud secrets add-iam-policy-binding replicate-api-token \
+    gcloud secrets add-iam-policy-binding fal-key \
       --member="serviceAccount:${SERVICE_ACCOUNT}" \
       --role="roles/secretmanager.secretAccessor" \
       --project="$PROJECT_ID" 2>/dev/null || true
@@ -154,8 +154,8 @@ DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
   --min-instances 0"
 
 # Add secrets if they exist
-if gcloud secrets describe replicate-api-token --project="$PROJECT_ID" &>/dev/null; then
-  DEPLOY_CMD="$DEPLOY_CMD --set-secrets REPLICATE_API_TOKEN=replicate-api-token:latest"
+if gcloud secrets describe fal-key --project="$PROJECT_ID" &>/dev/null; then
+  DEPLOY_CMD="$DEPLOY_CMD --set-secrets FAL_KEY=fal-key:latest"
 fi
 
 if gcloud secrets describe api-key --project="$PROJECT_ID" &>/dev/null; then

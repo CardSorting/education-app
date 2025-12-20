@@ -14,17 +14,23 @@ import type { EducationSection, EducationModule } from '../types';
 
 export interface PrintExportOptions {
   title: string;
-  onProgress?: (message: string) => void;
+  onProgress?: (message: string, progress?: { current: number; total: number; percentage: number }) => void;
   renderSection?: (
     container: HTMLElement,
     module: EducationModule,
     section: EducationSection
-  ) => Promise<void>;
+  ) => Promise<any>; // Returns React root for cleanup
+  maxRetries?: number; // Max retries for failed sections (default: 1)
+  batchSize?: number; // Number of sections to render in parallel (default: 1, sequential)
+  enableCancellation?: boolean; // Allow cancellation during export
 }
 
 export interface PrintExportProgress {
-  stage: 'preparing' | 'printing' | 'complete';
+  stage: 'preparing' | 'rendering' | 'validating' | 'printing' | 'complete' | 'cancelled';
   message: string;
+  current?: number;
+  total?: number;
+  percentage?: number;
 }
 
 /**
@@ -38,6 +44,25 @@ export class PrintPDFService {
   private printContainer: HTMLElement | null = null;
   private originalBodyStyles: string = '';
   private cleanupFunctions: Array<() => void> = [];
+  private reactRoots: Array<{ root: any; container: HTMLElement }> = [];
+  private isExporting: boolean = false;
+  private renderTimeouts: Array<NodeJS.Timeout> = [];
+  private isCleanedUp: boolean = false;
+  private isCancelled: boolean = false;
+  private abortController: AbortController | null = null;
+
+  /**
+   * Cancels the current export operation
+   */
+  cancel(): void {
+    if (this.isExporting && !this.isCancelled) {
+      this.isCancelled = true;
+      if (this.abortController) {
+        this.abortController.abort();
+      }
+      this.cleanup();
+    }
+  }
 
   /**
    * Exports content to PDF using browser print functionality
@@ -46,90 +71,210 @@ export class PrintPDFService {
     sections: Array<{ module: EducationModule; section: EducationSection }>,
     options: PrintExportOptions
   ): Promise<void> {
-    const { title, onProgress, renderSection } = options;
+    // Prevent multiple simultaneous exports
+    if (this.isExporting) {
+      throw new Error('Export already in progress. Please wait for the current export to complete.');
+    }
+
+    // Validate inputs
+    if (!sections || sections.length === 0) {
+      throw new Error('No sections provided for export.');
+    }
+
+    if (!options || !options.title) {
+      throw new Error('Export options must include a title.');
+    }
+
+    // Pre-flight checks
+    this.validatePreFlightChecks(sections);
+
+    // Reset state
+    this.isExporting = true;
+    this.isCleanedUp = false;
+    this.isCancelled = false;
+    this.reactRoots = [];
+    this.renderTimeouts = [];
+    this.abortController = new AbortController();
+
+    const { 
+      title, 
+      onProgress, 
+      renderSection,
+      maxRetries = 1,
+      batchSize = 1,
+      enableCancellation = false
+    } = options;
+
+    const totalSections = sections.length;
 
     try {
       this.updateProgress(onProgress, {
         stage: 'preparing',
-        message: 'Preparing content for printing...',
-      });
+        message: `Preparing ${totalSections} section${totalSections > 1 ? 's' : ''} for printing...`,
+      }, { current: 0, total: totalSections, percentage: 0 });
+
+      // Check for cancellation
+      if (this.isCancelled) {
+        throw new Error('Export was cancelled');
+      }
 
       // Create print container with all sections
       const sectionContainers = this.preparePrintContainer(sections, title);
 
       // Render React components into containers if render function provided
       if (renderSection) {
-        this.updateProgress(onProgress, {
-          stage: 'preparing',
-          message: 'Rendering sections...',
-        });
-
-        for (let i = 0; i < sections.length; i++) {
-          const { module, section } = sections[i];
-          const container = sectionContainers[i];
-          
-          if (container) {
-            await renderSection(container, module, section);
-            
-            // Force a reflow to ensure React has rendered
-            void container.offsetHeight;
-            
-            // Wait a bit more for React to fully render
-            await new Promise(resolve => setTimeout(resolve, 200));
-          }
-        }
+        await this.renderSectionsWithRetry(
+          sections,
+          sectionContainers,
+          renderSection,
+          onProgress,
+          maxRetries,
+          batchSize
+        );
       }
+
+      // Check for cancellation
+      if (this.isCancelled) {
+        throw new Error('Export was cancelled');
+      }
+
+      this.updateProgress(onProgress, {
+        stage: 'validating',
+        message: 'Waiting for content to be ready...',
+      }, { current: totalSections, total: totalSections, percentage: 90 });
 
       // Wait for content to render (images, etc.)
       await this.waitForContentReady();
 
       // Additional wait to ensure React has fully rendered all content
-      await new Promise(resolve => setTimeout(resolve, 500));
+      await new Promise(resolve => {
+        const timeout = setTimeout(resolve, 500);
+        this.renderTimeouts.push(timeout);
+      });
+
+      // Check for cancellation again
+      if (this.isCancelled) {
+        throw new Error('Export was cancelled');
+      }
+
+      // Verify print container still exists
+      if (!this.printContainer || !this.printContainer.isConnected) {
+        throw new Error('Print container was removed before export could complete.');
+      }
 
       // Verify content is actually rendered
       const educationPages = this.printContainer?.querySelectorAll('.education-page');
       if (!educationPages || educationPages.length === 0) {
+        // Check if any containers have render errors
+        const errorContainers = this.printContainer?.querySelectorAll('[data-render-error="true"]');
+        if (errorContainers && errorContainers.length > 0) {
+          throw new Error(`Failed to render ${errorContainers.length} section(s). Please try again.`);
+        }
         throw new Error('No pages found. Content failed to render.');
       }
       
       // Check each page has content blocks
       let hasValidContent = false;
+      let pagesWithContent = 0;
+      let totalContentBlocks = 0;
+      
       educationPages.forEach((page) => {
         const contentBlocks = page.querySelectorAll('[data-block-type]');
         const textContent = page.textContent?.trim() || '';
-        if (contentBlocks.length > 0 || textContent.length > 50) {
+        const hasBlocks = contentBlocks.length > 0;
+        const hasText = textContent.length > 50;
+        
+        if (hasBlocks || hasText) {
           hasValidContent = true;
+          pagesWithContent++;
+          totalContentBlocks += contentBlocks.length;
         }
       });
       
       if (!hasValidContent) {
-        console.warn('[PDF Export] Content blocks may not have rendered properly');
-        // Don't throw, just warn - let print dialog open anyway
+        throw new Error('No content found in any pages. Please ensure sections have content before exporting.');
+      }
+
+      // Warn if some pages are missing content
+      if (pagesWithContent < educationPages.length) {
+        const missingCount = educationPages.length - pagesWithContent;
+        console.warn(`[PDF Export] ${missingCount} page(s) may be missing content`);
+      }
+
+      console.log(`[PDF Export] Successfully rendered ${pagesWithContent}/${educationPages.length} pages with ${totalContentBlocks} content blocks`);
+
+      this.updateProgress(onProgress, {
+        stage: 'validating',
+        message: 'Validating rendered content...',
+      }, { current: totalSections, total: totalSections, percentage: 95 });
+
+      // Check for cancellation
+      if (this.isCancelled) {
+        throw new Error('Export was cancelled');
       }
 
       this.updateProgress(onProgress, {
         stage: 'printing',
         message: 'Opening print dialog...\n\nTip: In print settings, disable "Headers and footers" to remove URLs.',
-      });
+      }, { current: totalSections, total: totalSections, percentage: 98 });
 
       // Small delay before print to ensure everything is ready
-      await new Promise(resolve => setTimeout(resolve, 200));
+      await new Promise(resolve => {
+        const timeout = setTimeout(resolve, 200);
+        this.renderTimeouts.push(timeout);
+      });
 
-      // Trigger browser print
-      window.print();
+      // Verify container still exists before printing
+      if (!this.printContainer || !this.printContainer.isConnected) {
+        throw new Error('Print container was removed before print dialog could open.');
+      }
+
+      // Trigger browser print with error handling
+      try {
+        window.print();
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+        throw new Error(`Failed to open print dialog: ${errorMessage}`);
+      }
+
+      if (this.isCancelled) {
+        this.updateProgress(onProgress, {
+          stage: 'cancelled',
+          message: 'Export was cancelled.',
+        }, { current: 0, total: totalSections, percentage: 0 });
+        throw new Error('Export was cancelled');
+      }
 
       this.updateProgress(onProgress, {
         stage: 'complete',
         message: 'Print dialog opened.\n\nTo remove "localhost:3000" from footer:\n1. In print dialog, click "More settings"\n2. Uncheck "Headers and footers"\n3. Then select "Save as PDF"',
-      });
+      }, { current: totalSections, total: totalSections, percentage: 100 });
 
       // Clean up after a delay to allow print dialog to open
+      // Use longer delay to ensure print dialog has time to initialize
       setTimeout(() => {
         this.cleanup();
-      }, 1000);
+      }, 2000);
     } catch (error) {
+      // Ensure cleanup happens even on error
       this.cleanup();
-      throw error;
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
+      
+      // Handle cancellation separately
+      if (this.isCancelled || errorMessage.includes('cancelled')) {
+        this.updateProgress(onProgress, {
+          stage: 'cancelled',
+          message: 'Export was cancelled.',
+        }, { current: 0, total: totalSections, percentage: 0 });
+        throw new Error('Export was cancelled');
+      }
+      
+      throw new Error(`PDF export failed: ${errorMessage}`);
+    } finally {
+      // Always reset exporting flag and cleanup
+      this.isExporting = false;
+      this.isCancelled = false;
+      this.abortController = null;
     }
   }
 
@@ -141,6 +286,17 @@ export class PrintPDFService {
     sections: Array<{ module: EducationModule; section: EducationSection }>,
     title: string
   ): HTMLElement[] {
+    // Clean up any existing print container first
+    const existingContainer = document.getElementById('print-pdf-container');
+    if (existingContainer) {
+      console.warn('[PDF Export] Removing existing print container');
+      try {
+        existingContainer.remove();
+      } catch (error) {
+        console.warn('[PDF Export] Error removing existing container:', error);
+      }
+    }
+
     // Store original body styles
     this.originalBodyStyles = document.body.getAttribute('style') || '';
 
@@ -151,6 +307,9 @@ export class PrintPDFService {
     // Ensure container can render content even when off-screen
     this.printContainer.style.width = '210mm';
     this.printContainer.style.minHeight = '100vh';
+    
+    // Add data attribute for tracking
+    this.printContainer.setAttribute('data-export-timestamp', Date.now().toString());
 
     // Add print-specific styles
     this.injectPrintStyles();
@@ -1436,13 +1595,23 @@ export class PrintPDFService {
 
   /**
    * Waits for content to be ready (images loaded, content blocks rendered, etc.)
+   * Includes timeout protection
    */
   private async waitForContentReady(): Promise<void> {
-    return new Promise((resolve) => {
-      if (!this.printContainer) {
-        resolve();
+    return new Promise((resolve, reject) => {
+      if (!this.printContainer || !this.printContainer.isConnected) {
+        reject(new Error('Print container not available'));
         return;
       }
+
+      // Overall timeout (10 seconds)
+      const overallTimeout = setTimeout(() => {
+        clearInterval(pollInterval);
+        console.warn('[PDF Export] Timeout waiting for content, proceeding with available content');
+        resolve();
+      }, 10000);
+      
+      this.renderTimeouts.push(overallTimeout);
 
       // Wait for content blocks to be rendered
       const checkContentBlocks = () => {
@@ -1486,40 +1655,313 @@ export class PrintPDFService {
 
       // Poll for content blocks
       let attempts = 0;
-      const maxAttempts = 20; // 2 seconds max
+      const maxAttempts = 50; // 5 seconds max
       const pollInterval = setInterval(() => {
         attempts++;
+        
+        // Check if container still exists
+        if (!this.printContainer || !this.printContainer.isConnected) {
+          clearInterval(pollInterval);
+          clearTimeout(overallTimeout);
+          reject(new Error('Print container was removed during content wait'));
+          return;
+        }
+        
         if (checkContentBlocks() && imagesLoaded) {
           clearInterval(pollInterval);
+          clearTimeout(overallTimeout);
           setTimeout(resolve, 200);
         } else if (attempts >= maxAttempts) {
           clearInterval(pollInterval);
+          clearTimeout(overallTimeout);
           console.warn('[PDF Export] Timeout waiting for content blocks, proceeding anyway');
           setTimeout(resolve, 200);
         }
       }, 100);
-
-      // Timeout fallback
-      setTimeout(() => {
-        clearInterval(pollInterval);
-        resolve();
-      }, 3000);
     });
   }
 
   /**
    * Cleans up temporary elements and styles
+   * Safe to call multiple times
    */
   private cleanup(): void {
-    this.cleanupFunctions.forEach((cleanup) => {
-      try {
-        cleanup();
-      } catch (error) {
-        console.warn('Error during cleanup:', error);
+    // Prevent double cleanup
+    if (this.isCleanedUp) {
+      return;
+    }
+
+    try {
+      // Clear all pending timeouts first
+      this.renderTimeouts.forEach(timeout => {
+        try {
+          clearTimeout(timeout);
+        } catch (error) {
+          console.warn('Error clearing timeout:', error);
+        }
+      });
+      this.renderTimeouts = [];
+
+      // Unmount all React roots first to prevent crashes
+      // Do this in reverse order to handle dependencies
+      for (let i = this.reactRoots.length - 1; i >= 0; i--) {
+        const { root, container } = this.reactRoots[i];
+        try {
+          // Verify container still exists before unmounting
+          if (container && container.isConnected) {
+            if (root && typeof root === 'object' && typeof root.unmount === 'function') {
+              root.unmount();
+            }
+          }
+        } catch (error) {
+          console.warn(`[PDF Export] Error unmounting React root ${i}:`, error);
+        }
+      }
+      this.reactRoots = [];
+
+      // Then run other cleanup functions
+      // Run in reverse order in case there are dependencies
+      for (let i = this.cleanupFunctions.length - 1; i >= 0; i--) {
+        try {
+          this.cleanupFunctions[i]();
+        } catch (error) {
+          console.warn(`[PDF Export] Error during cleanup function ${i}:`, error);
+        }
+      }
+      this.cleanupFunctions = [];
+
+      // Clear print container reference
+      this.printContainer = null;
+      this.isCleanedUp = true;
+    } catch (error) {
+      console.error('[PDF Export] Critical error during cleanup:', error);
+      // Force reset state even if cleanup fails
+      this.reactRoots = [];
+      this.cleanupFunctions = [];
+      this.printContainer = null;
+      this.renderTimeouts = [];
+      this.isCleanedUp = true;
+    }
+  }
+
+  /**
+   * Validates pre-flight checks before starting export
+   */
+  private validatePreFlightChecks(
+    sections: Array<{ module: EducationModule; section: EducationSection }>
+  ): void {
+    const startTime = performance.now();
+
+    // Check for very large documents
+    if (sections.length > 100) {
+      console.warn(`[PDF Export] Large document detected: ${sections.length} sections. Export may take longer.`);
+    }
+
+    // Check total content blocks
+    const totalBlocks = sections.reduce((sum, { section }) => {
+      return sum + (section.content_blocks?.length || 0);
+    }, 0);
+
+    if (totalBlocks > 500) {
+      console.warn(`[PDF Export] Large number of content blocks: ${totalBlocks}. Export may take longer.`);
+    }
+
+    // Estimate memory usage (rough calculation)
+    const estimatedMemoryMB = (totalBlocks * 0.5) + (sections.length * 0.1);
+    if (estimatedMemoryMB > 50) {
+      console.warn(`[PDF Export] Estimated memory usage: ~${Math.round(estimatedMemoryMB)}MB. Ensure sufficient memory.`);
+    }
+
+    // Validate sections have required data
+    sections.forEach(({ module, section }, index) => {
+      if (!section) {
+        throw new Error(`Section at index ${index} is null or undefined`);
+      }
+      if (!module) {
+        throw new Error(`Module for section "${section.title}" is null or undefined`);
+      }
+      if (!section.title) {
+        throw new Error(`Section at index ${index} is missing a title`);
       }
     });
-    this.cleanupFunctions = [];
-    this.printContainer = null;
+
+    const validationTime = performance.now() - startTime;
+    if (validationTime > 100) {
+      console.warn(`[PDF Export] Pre-flight validation took ${Math.round(validationTime)}ms`);
+    }
+  }
+
+  /**
+   * Renders sections with retry logic and batch processing
+   */
+  private async renderSectionsWithRetry(
+    sections: Array<{ module: EducationModule; section: EducationSection }>,
+    sectionContainers: HTMLElement[],
+    renderSection: NonNullable<PrintExportOptions['renderSection']>,
+    onProgress: PrintExportOptions['onProgress'],
+    maxRetries: number,
+    batchSize: number
+  ): Promise<void> {
+    const startTime = performance.now();
+    const totalSections = sections.length;
+    let successfulRenders = 0;
+    let failedSections: Array<{ index: number; section: EducationSection; error: string }> = [];
+    const renderTimes: number[] = [];
+
+    this.updateProgress(onProgress, {
+      stage: 'rendering',
+      message: `Rendering ${totalSections} section${totalSections > 1 ? 's' : ''}...`,
+    }, { current: 0, total: totalSections, percentage: 5 });
+
+    // Process sections in batches
+    for (let batchStart = 0; batchStart < sections.length; batchStart += batchSize) {
+      // Check for cancellation
+      if (this.isCancelled) {
+        throw new Error('Export was cancelled');
+      }
+
+      const batchEnd = Math.min(batchStart + batchSize, sections.length);
+      const batch = sections.slice(batchStart, batchEnd);
+      const batchContainers = sectionContainers.slice(batchStart, batchEnd);
+
+        // Render batch (sequentially if batchSize is 1, or in parallel if > 1)
+        const batchPromises = batch.map(async ({ module, section }, batchIndex) => {
+          const globalIndex = batchStart + batchIndex;
+          const container = batchContainers[batchIndex];
+          const sectionStartTime = performance.now();
+
+          if (!container) {
+            console.warn(`[PDF Export] Container missing for section "${section.title}"`);
+            return null;
+          }
+
+          // Validate container is still in DOM
+          if (!container.isConnected) {
+            console.warn(`[PDF Export] Container for section "${section.title}" is not connected to DOM`);
+            return null;
+          }
+
+          // Retry logic
+          let lastError: Error | null = null;
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+              // Check for cancellation
+              if (this.isCancelled) {
+                throw new Error('Export was cancelled');
+              }
+
+            // Add timeout protection for rendering (30 seconds per section)
+            const renderPromise = renderSection(container, module, section);
+            const timeoutPromise = new Promise<never>((_, reject) => {
+              const timeout = setTimeout(() => {
+                reject(new Error(`Rendering timeout for section "${section.title}"`));
+              }, 30000);
+              this.renderTimeouts.push(timeout);
+            });
+
+            // Store React root if returned by renderSection
+            const root = await Promise.race([renderPromise, timeoutPromise]) as any;
+
+            if (root && typeof root === 'object') {
+              // Validate root has unmount method
+              if (typeof root.unmount === 'function') {
+                this.reactRoots.push({ root, container });
+              } else {
+                console.warn(`[PDF Export] React root for section "${section.title}" does not have unmount method`);
+              }
+            }
+
+            // Force a reflow to ensure React has rendered
+            void container.offsetHeight;
+
+            // Wait a bit more for React to fully render
+            await new Promise(resolve => {
+              const timeout = setTimeout(resolve, 200);
+              this.renderTimeouts.push(timeout);
+            });
+
+            // Success - update progress
+            successfulRenders++;
+            const renderTime = performance.now() - sectionStartTime;
+            renderTimes.push(renderTime);
+            const percentage = Math.floor((successfulRenders / totalSections) * 90) + 5; // 5-95%
+            this.updateProgress(onProgress, {
+              stage: 'rendering',
+              message: `Rendered ${successfulRenders}/${totalSections} sections...`,
+            }, { current: successfulRenders, total: totalSections, percentage });
+
+            // Log slow renders
+            if (renderTime > 5000) {
+              console.warn(`[PDF Export] Section "${section.title}" took ${Math.round(renderTime)}ms to render`);
+            }
+
+            return root;
+          } catch (error) {
+            lastError = error instanceof Error ? error : new Error('Unknown error');
+            
+            if (attempt < maxRetries) {
+              console.warn(`[PDF Export] Retry ${attempt + 1}/${maxRetries} for section "${section.title}"`);
+              // Wait before retry (exponential backoff)
+              await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+            } else {
+              // Final attempt failed
+              const errorMessage = lastError.message;
+              console.error(`[PDF Export] Error rendering section "${section.title}" after ${maxRetries + 1} attempts:`, errorMessage);
+              
+              // Mark container as failed
+              container.setAttribute('data-render-error', 'true');
+              container.setAttribute('data-error-message', errorMessage);
+              
+              failedSections.push({
+                index: globalIndex,
+                section,
+                error: errorMessage
+              });
+            }
+          }
+        }
+
+        return null;
+      });
+
+      // Wait for batch to complete
+      await Promise.all(batchPromises);
+
+      // Small delay between batches to prevent overwhelming the browser
+      if (batchEnd < sections.length) {
+        await new Promise(resolve => {
+          const timeout = setTimeout(resolve, 100);
+          this.renderTimeouts.push(timeout);
+        });
+      }
+    }
+
+    // Clear all render timeouts
+    this.renderTimeouts.forEach(timeout => clearTimeout(timeout));
+    this.renderTimeouts = [];
+
+    // Report results
+    const totalRenderTime = performance.now() - startTime;
+    const avgRenderTime = renderTimes.length > 0 
+      ? renderTimes.reduce((a, b) => a + b, 0) / renderTimes.length 
+      : 0;
+
+    if (failedSections.length > 0) {
+      console.warn(`[PDF Export] ${failedSections.length} section(s) failed to render:`, 
+        failedSections.map(f => f.section.title).join(', '));
+      
+      // If all sections failed, throw error
+      if (failedSections.length === totalSections) {
+        throw new Error(`All ${totalSections} sections failed to render. Please try again.`);
+      }
+      
+      // If more than half failed, warn but continue
+      if (failedSections.length > totalSections / 2) {
+        console.warn(`[PDF Export] Warning: More than half of sections failed to render. Export may be incomplete.`);
+      }
+    }
+
+    console.log(`[PDF Export] Successfully rendered ${successfulRenders}/${totalSections} sections in ${Math.round(totalRenderTime)}ms (avg: ${Math.round(avgRenderTime)}ms/section)`);
   }
 
   /**
@@ -1527,11 +1969,16 @@ export class PrintPDFService {
    */
   private updateProgress(
     onProgress: PrintExportOptions['onProgress'],
-    progress: PrintExportProgress
+    progress: PrintExportProgress,
+    numericProgress?: { current: number; total: number; percentage: number }
   ): void {
     if (onProgress) {
       try {
-        onProgress(progress.message);
+        if (numericProgress) {
+          onProgress(progress.message, numericProgress);
+        } else {
+          onProgress(progress.message);
+        }
       } catch (error) {
         console.warn('Progress callback error:', error);
       }
@@ -1550,12 +1997,14 @@ export class PrintPDFService {
 
 /**
  * Main export function for browser print-based PDF export
+ * Returns the service instance for potential cancellation
  */
 export async function exportToPDFViaPrint(
   sections: Array<{ module: EducationModule; section: EducationSection }>,
   options: PrintExportOptions
-): Promise<void> {
+): Promise<PrintPDFService> {
   const service = new PrintPDFService();
-  return service.exportToPDF(sections, options);
+  await service.exportToPDF(sections, options);
+  return service;
 }
 

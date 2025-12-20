@@ -22,10 +22,10 @@ npm install
    - Or create `.env` manually with:
    ```
    GEMINI_API_KEY=your_gemini_api_key_here
-   REPLICATE_API_TOKEN=your_replicate_api_token_here
+   FAL_KEY=your_fal_api_key_here
    ```
    - Get your Gemini API key from: https://aistudio.google.com/app/apikey
-   - Get your Replicate API token from: https://replicate.com/account/api-tokens
+   - Get your fal.ai API key from: https://fal.ai/dashboard
 
 3. Start the development servers:
    - **Option 1**: Run both frontend and backend together:
@@ -60,11 +60,11 @@ Deploy the backend server to Google Cloud Run for production use:
 ```bash
 # Quick setup (Node.js script)
 npm run setup:cloudrun -- --project-id YOUR_PROJECT_ID \
-  --replicate-token YOUR_TOKEN \
+  --fal-key YOUR_FAL_KEY \
   --api-key YOUR_KEY
 
 # Or use bash script
-./setup-cloudrun.sh YOUR_PROJECT_ID us-central1 YOUR_TOKEN YOUR_KEY
+./setup-cloudrun.sh YOUR_PROJECT_ID us-central1 YOUR_FAL_KEY YOUR_KEY
 ```
 
 See [SETUP.md](./SETUP.md) for detailed deployment instructions.
@@ -84,7 +84,7 @@ After deployment, update your client's `VITE_API_BASE_URL` environment variable 
 - Vite
 - Tailwind CSS
 - Google Gemini AI (for content generation)
-- Replicate google/nano-banana-pro (for image generation via backend proxy)
+- fal.ai Nano Banana Pro (for image generation via backend proxy)
 - Express.js (backend API server)
 - Google Cloud Run (for production deployment)
 - Browser Print API for PDF export (native, no dependencies)

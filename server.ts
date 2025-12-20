@@ -1,7 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import Replicate from 'replicate';
 import { v4 as uuidv4 } from 'uuid';
 import { GoogleGenAI, Part } from '@google/genai';
 import { writeFile } from 'fs/promises';
@@ -45,10 +44,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// Initialize Replicate client
-const replicate = new Replicate({
-  auth: process.env.REPLICATE_API_TOKEN || process.env.API_KEY,
-});
+// fal.ai Queue API configuration
+const FAL_QUEUE_BASE_URL = 'https://queue.fal.run';
+const FAL_MODEL_ID = 'fal-ai/nano-banana-pro';
 
 // Initialize Google GenAI client
 const MODEL_NAMES = {
@@ -105,7 +103,7 @@ function createInputParams(
   aspectRatio: string,
   outputFormat: string
 ) {
-  // Map aspect ratio to google/nano-banana-pro format
+  // Map aspect ratio to fal.ai nano-banana-pro format
   const aspectRatioMap: Record<string, string> = {
     '1:1': '1:1',
     '3:4': '3:4',
@@ -114,18 +112,20 @@ function createInputParams(
     '9:16': '9:16',
   };
   
-  // Map output format (default to png if not supported)
+  // Map output format (nano-banana-pro supports jpeg, png, webp)
   const formatMap: Record<string, string> = {
     'png': 'png',
-    'webp': 'png', // nano-banana-pro may not support webp, default to png
-    'jpg': 'png',
-    'jpeg': 'png',
+    'webp': 'webp',
+    'jpg': 'jpeg',
+    'jpeg': 'jpeg',
   };
   
   return {
     prompt,
     aspect_ratio: aspectRatioMap[aspectRatio] || '4:3',
     output_format: formatMap[outputFormat?.toLowerCase()] || 'png',
+    num_images: 1,
+    resolution: '1K',
   };
 }
 
@@ -267,14 +267,150 @@ function isRateLimitError(error: any): boolean {
   );
 }
 
+// fal.ai Queue API helper functions
+async function submitQueueRequest(input: any, requestId: string): Promise<{ request_id: string; response_url: string; status_url: string }> {
+  const falKey = process.env.FAL_KEY;
+  if (!falKey) {
+    throw new Error('FAL_KEY is not configured');
+  }
+
+  const response = await fetch(`${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Key ${falKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(input),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to submit queue request: ${response.status} ${response.statusText} - ${errorText}`);
+  }
+
+  return await response.json();
+}
+
+async function getQueueStatus(requestId: string, falRequestId: string, withLogs: boolean = true): Promise<{ status: string; queue_position?: number; logs?: any[]; response_url: string }> {
+  const falKey = process.env.FAL_KEY;
+  if (!falKey) {
+    throw new Error('FAL_KEY is not configured');
+  }
+
+  const url = `${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}/requests/${falRequestId}/status${withLogs ? '?logs=1' : ''}`;
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'Authorization': `Key ${falKey}`,
+    },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to get queue status: ${response.status} ${response.statusText} - ${errorText}`);
+  }
+
+  return await response.json();
+}
+
+async function getQueueResponse(requestId: string, falRequestId: string): Promise<any> {
+  const falKey = process.env.FAL_KEY;
+  if (!falKey) {
+    throw new Error('FAL_KEY is not configured');
+  }
+
+  const url = `${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}/requests/${falRequestId}`;
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'Authorization': `Key ${falKey}`,
+    },
+  });
+
+  if (response.status === 404) {
+    throw new Error('Request not found');
+  }
+
+  if (response.status === 400) {
+    throw new Error('Request has not been completed yet');
+  }
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to get queue response: ${response.status} ${response.statusText} - ${errorText}`);
+  }
+
+  const data = await response.json();
+  return data.response || data;
+}
+
+async function pollQueueUntilComplete(
+  requestId: string,
+  falRequestId: string,
+  statusUrl: string,
+  maxWaitTime: number = MAX_WAIT_TIME
+): Promise<any> {
+  const startTime = Date.now();
+  let pollInterval = INITIAL_POLL_INTERVAL;
+  let lastStatus: string = 'IN_QUEUE';
+
+  while (Date.now() - startTime < maxWaitTime) {
+    try {
+      const status = await getQueueStatus(requestId, falRequestId, true);
+      lastStatus = status.status;
+
+      // Log queue position if in queue
+      if (status.status === 'IN_QUEUE' && status.queue_position !== undefined) {
+        console.log(`[${requestId}] Queue position: ${status.queue_position}`);
+      }
+
+      // Log progress logs if available
+      if (status.logs && Array.isArray(status.logs)) {
+        status.logs.forEach((log: any) => {
+          if (log.message) {
+            console.log(`[${requestId}] ${log.message}`);
+          }
+        });
+      }
+
+      // If completed, get the response
+      if (status.status === 'COMPLETED') {
+        console.log(`[${requestId}] Request completed, fetching response...`);
+        return await getQueueResponse(requestId, falRequestId);
+      }
+
+      // If in progress or in queue, wait and poll again
+      if (status.status === 'IN_PROGRESS' || status.status === 'IN_QUEUE') {
+        await new Promise(resolve => setTimeout(resolve, pollInterval));
+        // Exponential backoff with max limit
+        pollInterval = Math.min(pollInterval * POLL_BACKOFF_MULTIPLIER, MAX_POLL_INTERVAL);
+        continue;
+      }
+
+      // Unknown status, throw error
+      throw new Error(`Unexpected queue status: ${status.status}`);
+    } catch (error: any) {
+      // If it's a network error and we haven't exceeded max retries, retry
+      if (isNetworkError(error) && Date.now() - startTime < maxWaitTime - 10000) {
+        console.warn(`[${requestId}] Network error while polling, retrying...`);
+        await new Promise(resolve => setTimeout(resolve, pollInterval));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw new Error(`Queue polling timeout after ${maxWaitTime}ms. Last status: ${lastStatus}`);
+}
+
 // Health check endpoint
 app.get('/health', (req, res) => {
-  const hasApiKey = !!(process.env.REPLICATE_API_TOKEN || process.env.API_KEY);
+  const hasFalKey = !!(process.env.FAL_KEY);
   const hasGeminiKey = !!(process.env.API_KEY || process.env.GEMINI_API_KEY);
   res.json({ 
     status: 'ok',
     timestamp: new Date().toISOString(),
-    apiKeyConfigured: hasApiKey,
+    falKeyConfigured: hasFalKey,
     geminiApiKeyConfigured: hasGeminiKey,
     uptime: process.uptime()
   });
@@ -486,10 +622,10 @@ app.post('/api/generate-image', async (req, res) => {
     const { prompt, aspectRatio, outputFormat } = req.body;
 
     // Validate API key
-    if (!process.env.REPLICATE_API_TOKEN && !process.env.API_KEY) {
-      console.error(`[${requestId}] Replicate API token not configured`);
+    if (!process.env.FAL_KEY) {
+      console.error(`[${requestId}] fal.ai API key not configured`);
       return res.status(500).json({ 
-        error: 'Replicate API token is not configured',
+        error: 'fal.ai API key (FAL_KEY) is not configured',
         requestId 
       });
     }
@@ -522,11 +658,27 @@ app.post('/api/generate-image', async (req, res) => {
     console.log(`[${requestId}] Prompt length: ${cleanedPrompt.length} chars (cleaned from ${prompt.length})`);
     console.log(`[${requestId}] Params:`, input);
 
-    // Generate image using google/nano-banana-pro with retry logic
-    let output;
+    // Generate image using fal.ai nano-banana-pro Queue API with retry logic
+    let result;
     try {
-      output = await withRetry(
-        () => replicate.run("google/nano-banana-pro", { input }),
+      result = await withRetry(
+        async () => {
+          // Step 1: Submit request to queue
+          console.log(`[${requestId}] Submitting request to fal.ai queue...`);
+          const queueResponse = await submitQueueRequest(input, requestId);
+          const falRequestId = queueResponse.request_id;
+          console.log(`[${requestId}] Request submitted, ID: ${falRequestId}`);
+
+          // Step 2: Poll queue until completed
+          const response = await pollQueueUntilComplete(
+            requestId,
+            falRequestId,
+            queueResponse.status_url,
+            MAX_WAIT_TIME
+          );
+
+          return { data: response };
+        },
         MAX_RETRIES,
         RETRY_DELAY,
         requestId
@@ -555,85 +707,60 @@ app.post('/api/generate-image', async (req, res) => {
       throw createError;
     }
 
-    if (!output) {
-      console.error(`[${requestId}] No output returned from Replicate`);
+    if (!result || !result.data) {
+      console.error(`[${requestId}] No output returned from fal.ai`);
       return res.status(500).json({ 
-        error: 'No output was returned from Replicate',
+        error: 'No output was returned from fal.ai',
         requestId
       });
     }
 
-    // Extract image URL from output
-    // google/nano-banana-pro returns a prediction object with an 'output' property that is a string URL
+    // Extract image URL from fal.ai response
+    // fal.ai nano-banana-pro returns { images: [{ url: string, ... }], description: string }
     let imageUrl: string | undefined;
     
-    console.log(`[${requestId}] Extracting image URL. Output type: ${typeof output}`);
+    console.log(`[${requestId}] Extracting image URL. Result type: ${typeof result}`);
     
-    // First, try direct string
-    if (typeof output === 'string' && isValidUrl(output)) {
-      imageUrl = output;
-    } else if (typeof output === 'object' && output !== null) {
-      console.log(`[${requestId}] Output keys:`, Object.keys(output));
-      
-      // Check if it's a prediction object with an 'output' property (most common case)
-      if (typeof (output as any).output === 'string' && isValidUrl((output as any).output)) {
-        imageUrl = (output as any).output;
-      } else if (Array.isArray((output as any).output) && (output as any).output.length > 0) {
-        // Output might be an array
-        const firstItem = (output as any).output[0];
-        if (typeof firstItem === 'string' && isValidUrl(firstItem)) {
-          imageUrl = firstItem;
-        }
-      } else if (typeof (output as any).url === 'function') {
-        // Check if output has a url() method
-        try {
-          const urlResult = (output as any).url();
-          const resolvedResult = urlResult instanceof Promise ? await urlResult : urlResult;
-          if (typeof resolvedResult === 'string' && isValidUrl(resolvedResult)) {
-            imageUrl = resolvedResult;
-          }
-        } catch (error) {
-          console.error(`[${requestId}] Error calling url() method:`, error);
-        }
-      } else if (typeof (output as any).url === 'string' && isValidUrl((output as any).url)) {
-        imageUrl = (output as any).url;
-      } else if (Array.isArray(output) && output.length > 0) {
-        // Sometimes the result itself is an array
-        const firstItem = output[0];
-        if (typeof firstItem === 'string' && isValidUrl(firstItem)) {
-          imageUrl = firstItem;
-        }
+    const data = result.data;
+    
+    // Check for images array
+    if (data.images && Array.isArray(data.images) && data.images.length > 0) {
+      const firstImage = data.images[0];
+      if (firstImage.url && typeof firstImage.url === 'string' && isValidUrl(firstImage.url)) {
+        imageUrl = firstImage.url;
+      } else if (typeof firstImage === 'string' && isValidUrl(firstImage)) {
+        imageUrl = firstImage;
       }
-      
-      // If still not found, use recursive search as fallback
-      if (!imageUrl) {
-        const foundUrl = findUrlInObject(output);
-        if (foundUrl) {
-          imageUrl = foundUrl;
-          console.log(`[${requestId}] Found URL using recursive search`);
-        }
+    }
+    
+    // Fallback: try to find URL in the response object
+    if (!imageUrl) {
+      const foundUrl = findUrlInObject(data);
+      if (foundUrl) {
+        imageUrl = foundUrl;
+        console.log(`[${requestId}] Found URL using recursive search`);
       }
     }
 
     // Ensure imageUrl is a string
     if (!imageUrl || typeof imageUrl !== 'string') {
-      console.error(`[${requestId}] Could not extract image URL from output`);
-      console.error(`[${requestId}] Output type: ${typeof output}`);
-      if (typeof output === 'object' && output !== null) {
-        console.error(`[${requestId}] Output keys:`, Object.keys(output));
-        // Try to inspect the output more deeply
+      console.error(`[${requestId}] Could not extract image URL from fal.ai response`);
+      console.error(`[${requestId}] Result type: ${typeof result}`);
+      if (result && typeof result === 'object' && result !== null) {
+        console.error(`[${requestId}] Result keys:`, Object.keys(result));
+        // Try to inspect the result more deeply
         try {
-          const outputStr = JSON.stringify(output, null, 2);
-          console.error(`[${requestId}] Output stringified (first 2000 chars):`, outputStr.substring(0, 2000));
+          const resultStr = JSON.stringify(result, null, 2);
+          console.error(`[${requestId}] Result stringified (first 2000 chars):`, resultStr.substring(0, 2000));
         } catch (e) {
-          console.error(`[${requestId}] Could not stringify output:`, e);
+          console.error(`[${requestId}] Could not stringify result:`, e);
         }
       }
       return res.status(500).json({ 
-        error: 'Could not extract image URL from Replicate response',
-        details: `Output type: ${typeof output}`,
+        error: 'Could not extract image URL from fal.ai response',
+        details: `Result type: ${typeof result}`,
         requestId,
-        outputStructure: typeof output === 'object' && output !== null ? Object.keys(output) : 'N/A'
+        resultStructure: result && typeof result === 'object' && result !== null ? Object.keys(result) : 'N/A'
       });
     }
     
@@ -645,7 +772,7 @@ app.post('/api/generate-image', async (req, res) => {
     if (!isValidUrl(urlString)) {
       console.error(`[${requestId}] Invalid URL format: ${urlString}`);
       return res.status(500).json({ 
-        error: 'Invalid image URL format returned from Replicate',
+        error: 'Invalid image URL format returned from fal.ai',
         requestId,
         url: urlString.substring(0, Math.min(100, urlString.length))
       });

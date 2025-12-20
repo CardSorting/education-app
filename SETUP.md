@@ -9,12 +9,12 @@ This guide explains how to programmatically set up and deploy the education-app 
 ```bash
 # Full setup with secrets
 npm run setup:cloudrun -- --project-id YOUR_PROJECT_ID \
-  --replicate-token YOUR_TOKEN \
+  --fal-key YOUR_FAL_KEY \
   --api-key YOUR_KEY
 
 # Or use the script directly
 node setup-cloudrun.js --project-id YOUR_PROJECT_ID \
-  --replicate-token YOUR_TOKEN \
+  --fal-key YOUR_FAL_KEY \
   --api-key YOUR_KEY
 ```
 
@@ -22,7 +22,7 @@ node setup-cloudrun.js --project-id YOUR_PROJECT_ID \
 
 ```bash
 # Full setup with secrets
-./setup-cloudrun.sh YOUR_PROJECT_ID us-central1 YOUR_REPLICATE_TOKEN YOUR_API_KEY
+./setup-cloudrun.sh YOUR_PROJECT_ID us-central1 YOUR_FAL_KEY YOUR_API_KEY
 
 # Setup without secrets (set via Cloud Run console later)
 ./setup-cloudrun.sh YOUR_PROJECT_ID
@@ -32,7 +32,7 @@ node setup-cloudrun.js --project-id YOUR_PROJECT_ID \
 
 ```bash
 python3 setup-cloudrun.py --project-id YOUR_PROJECT_ID \
-  --replicate-token YOUR_TOKEN \
+  --fal-key YOUR_FAL_KEY \
   --api-key YOUR_KEY
 ```
 
@@ -76,7 +76,7 @@ node setup-cloudrun.js [options]
 Options:
   --project-id <id>        GCP Project ID (required)
   --region <region>        Deployment region (default: us-central1)
-  --replicate-token <token> Replicate API token
+  --fal-key <key>          fal.ai API key
   --api-key <key>         Google AI API key
   --skip-build             Skip Docker build/push
   --skip-secrets           Skip secrets setup
@@ -90,7 +90,7 @@ Options:
 node setup-cloudrun.js \
   --project-id my-education-app \
   --region us-central1 \
-  --replicate-token r8_xxxxxxxxxxxx \
+  --fal-key fal_xxxxxxxxxxxx \
   --api-key AIzaSyxxxxxxxxxxxx
 
 # Setup without secrets (set manually later)
@@ -107,7 +107,7 @@ node setup-cloudrun.js \
 ### Bash Script
 
 ```bash
-./setup-cloudrun.sh [PROJECT_ID] [REGION] [REPLICATE_TOKEN] [API_KEY]
+./setup-cloudrun.sh [PROJECT_ID] [REGION] [FAL_KEY] [API_KEY]
 ```
 
 **Examples:**
@@ -139,9 +139,9 @@ gcloud services enable secretmanager.googleapis.com
 ### 2. Create Secrets
 
 ```bash
-# Create Replicate token secret
-echo -n "your-replicate-token" | \
-  gcloud secrets create replicate-api-token --data-file=-
+# Create fal.ai key secret
+echo -n "your-fal-key" | \
+  gcloud secrets create fal-key --data-file=-
 
 # Create API key secret
 echo -n "your-api-key" | \
@@ -154,7 +154,7 @@ echo -n "your-api-key" | \
 PROJECT_NUMBER=$(gcloud projects describe YOUR_PROJECT_ID --format="value(projectNumber)")
 SERVICE_ACCOUNT="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
-gcloud secrets add-iam-policy-binding replicate-api-token \
+gcloud secrets add-iam-policy-binding fal-key \
   --member="serviceAccount:${SERVICE_ACCOUNT}" \
   --role="roles/secretmanager.secretAccessor"
 
@@ -181,7 +181,7 @@ gcloud run deploy education-app-server \
   --port 8080 \
   --memory 512Mi \
   --timeout 540 \
-  --set-secrets REPLICATE_API_TOKEN=replicate-api-token:latest,API_KEY=api-key:latest
+  --set-secrets FAL_KEY=fal-key:latest,API_KEY=api-key:latest
 ```
 
 ## After Deployment

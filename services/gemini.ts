@@ -6,7 +6,7 @@ import { AsyncQueue } from "../lib/queue";
 // Initialize a queue for image generation tasks to ensure sequential processing
 const imageQueue = new AsyncQueue(1);
 
-// Backend API endpoint for image generation (proxy to Replicate)
+// Backend API endpoint for image generation (proxy to fal.ai)
 // Defaults to Cloud Run URL in production, localhost for development
 const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 
   ((import.meta as any).env?.MODE === 'production' 
@@ -19,7 +19,7 @@ const withRetry = async <T>(fn: () => Promise<T>, retries = 2, delay = 2000): Pr
     return await fn();
   } catch (error: any) {
     if (retries > 0) {
-      console.warn(`Replicate API Request failed. Retrying in ${delay}ms...`, error.message);
+      console.warn(`fal.ai API Request failed. Retrying in ${delay}ms...`, error.message);
       await new Promise(resolve => setTimeout(resolve, delay));
       return withRetry(fn, retries - 1, delay * 2);
     }
@@ -148,7 +148,7 @@ async function fetchWithTimeout(
 
 /**
  * GENERIC VISUAL ASSET GENERATOR
- * Handles image generation for educational content using Replicate FLUX.2 [max].
+ * Handles image generation for educational content using fal.ai Nano Banana Pro.
  * Uses backend API proxy to avoid CORS issues.
  */
 export const generateVisualAsset = async (
@@ -161,7 +161,7 @@ export const generateVisualAsset = async (
     // Combine specific prompt with style modifier
     const fullPrompt = styleModifier ? `${prompt}. ${styleModifier}` : prompt;
 
-    // Map aspect ratios to Replicate format
+    // Map aspect ratios to fal.ai format
     const aspectRatioMap: Record<string, string> = {
       '1:1': '1:1',
       '3:4': '3:4',
@@ -170,11 +170,11 @@ export const generateVisualAsset = async (
       '9:16': '9:16',
     };
 
-    const replicateAspectRatio = aspectRatioMap[aspectRatio] || '1:1';
+    const falAspectRatio = aspectRatioMap[aspectRatio] || '1:1';
 
     console.log('[generateVisualAsset] Starting image generation request...');
 
-    // Call backend API to generate image using google/nano-banana-pro
+    // Call backend API to generate image using fal.ai nano-banana-pro
     // Use timeout to prevent hanging indefinitely
     let response: Response;
     try {
@@ -187,11 +187,8 @@ export const generateVisualAsset = async (
           },
           body: JSON.stringify({
             prompt: fullPrompt,
-            aspectRatio: replicateAspectRatio,
-            resolution: "1 MP",
+            aspectRatio: falAspectRatio,
             outputFormat: "webp",
-            outputQuality: 80,
-            safetyTolerance: 2,
           }),
         },
         IMAGE_GENERATION_TIMEOUT

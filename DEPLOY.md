@@ -18,7 +18,7 @@ This guide explains how to deploy the education-app server to Google Cloud Run.
 
 Set the following secrets in Cloud Run (or use Secret Manager):
 
-- `REPLICATE_API_TOKEN` - Your Replicate API token
+- `FAL_KEY` - Your fal.ai API key
 - `API_KEY` - Your Google AI API key (optional, if using Gemini)
 
 ## Deployment Options
@@ -54,20 +54,20 @@ gcloud builds submit --config cloudbuild.yaml
      --cpu 1 \
      --timeout 540 \
      --max-instances 10 \
-     --set-env-vars PORT=8080,REPLICATE_API_TOKEN=your_token_here
+     --set-env-vars PORT=8080,FAL_KEY=your_fal_key_here
    ```
 
 ### Option 3: Deploy with Environment Variables from Secret Manager
 
 1. Create secrets:
    ```bash
-   echo -n "your-replicate-token" | gcloud secrets create replicate-api-token --data-file=-
+   echo -n "your-fal-key" | gcloud secrets create fal-key --data-file=-
    echo -n "your-api-key" | gcloud secrets create api-key --data-file=-
    ```
 
 2. Grant Cloud Run access:
    ```bash
-   gcloud secrets add-iam-policy-binding replicate-api-token \
+   gcloud secrets add-iam-policy-binding fal-key \
      --member="serviceAccount:YOUR_SERVICE_ACCOUNT@YOUR_PROJECT_ID.iam.gserviceaccount.com" \
      --role="roles/secretmanager.secretAccessor"
    ```
@@ -84,7 +84,7 @@ gcloud builds submit --config cloudbuild.yaml
      --cpu 1 \
      --timeout 540 \
      --max-instances 10 \
-     --set-secrets REPLICATE_API_TOKEN=replicate-api-token:latest,API_KEY=api-key:latest
+     --set-secrets FAL_KEY=fal-key:latest,API_KEY=api-key:latest
    ```
 
 ## Update Client Configuration
