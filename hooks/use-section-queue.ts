@@ -198,7 +198,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         maxRetries: 2,
         retryDelay: 2000,
         maxQueueSize: 50,
-        timeout: 180000, // 3 minutes timeout for visual generation
+        timeout: 420000, // 7 minutes timeout for visual generation (server max 5min + buffer)
         retryJitter: 0.1,
       });
 

@@ -4,9 +4,6 @@ import { EducationState, EducationArtifact, EducationSection, EducationModule, E
 import { generateStructuredLayout, generateVisualAsset } from '../services/gemini';
 import { exportToPDFViaPrint } from '../lib/pdf-print-service';
 import { calculateContentConstraints } from '../lib/print-utils';
-
-// Calculate content constraints once at module level for UI display
-const CONTENT_CONSTRAINTS = calculateContentConstraints();
 import { useMedia } from '../hooks/use-media';
 import { useSectionQueue, type SectionGenerationTask } from '../hooks/use-section-queue';
 import { 
@@ -36,8 +33,11 @@ import {
   FileText, Image as ImageIcon, LayoutTemplate, ArrowRight, ArrowLeft, 
   CheckCircle2, Sparkles, Download, X, Upload, Palette, Library, 
   Lock, RefreshCw, ChevronRight, GraduationCap, Layers, Plus, Trash2, GripVertical, Beaker,
-  BookOpen, Info
+  BookOpen, Info, FileJson, AlertCircle
 } from 'lucide-react';
+
+// Calculate content constraints once at module level for UI display
+const CONTENT_CONSTRAINTS = calculateContentConstraints();
 
 const STEPS = [
   { id: 1, title: 'Curriculum', icon: FileText, desc: 'Scope' },
@@ -83,6 +83,11 @@ export const EducationGenerator: React.FC = () => {
   });
 
   const [isExporting, setIsExporting] = useState(false);
+  
+  // JSON Import Modal State
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [jsonInput, setJsonInput] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
   
   // Interactive Generation State
   const [activeModuleIndex, setActiveModuleIndex] = useState(0);
@@ -363,6 +368,98 @@ export const EducationGenerator: React.FC = () => {
       };
       return { ...prev, chapters: newChapters };
     });
+  };
+
+  // JSON Import Functions
+  const handleOpenImportModal = () => {
+    setIsImportModalOpen(true);
+    setJsonInput('');
+    setImportError(null);
+  };
+
+  const handleCloseImportModal = () => {
+    setIsImportModalOpen(false);
+    setJsonInput('');
+    setImportError(null);
+  };
+
+  const validateAndParseJson = (jsonString: string): ChapterData[] | null => {
+    try {
+      const parsed = JSON.parse(jsonString);
+      
+      // Handle both array format and object with chapters property
+      let chapters: any[] = [];
+      if (Array.isArray(parsed)) {
+        chapters = parsed;
+      } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.chapters)) {
+        chapters = parsed.chapters;
+      } else {
+        throw new Error('JSON must be an array of chapters or an object with a "chapters" array');
+      }
+
+      // Validate structure
+      const validatedChapters: ChapterData[] = chapters.map((chapter, idx) => {
+        if (!chapter || typeof chapter !== 'object') {
+          throw new Error(`Chapter ${idx + 1} is not a valid object`);
+        }
+
+        const title = typeof chapter.title === 'string' ? chapter.title : '';
+        
+        let subsections: ChapterSubsection[] = [];
+        if (Array.isArray(chapter.subsections)) {
+          subsections = chapter.subsections.map((sub: any, subIdx: number) => {
+            if (!sub || typeof sub !== 'object') {
+              throw new Error(`Subsection ${subIdx + 1} in chapter ${idx + 1} is not a valid object`);
+            }
+            return {
+              title: typeof sub.title === 'string' ? sub.title : '',
+              content: typeof sub.content === 'string' ? sub.content : ''
+            };
+          });
+        }
+
+        // Ensure at least one subsection
+        if (subsections.length === 0) {
+          subsections = [{ title: 'Content', content: '' }];
+        }
+
+        return { title, subsections };
+      });
+
+      if (validatedChapters.length === 0) {
+        throw new Error('At least one chapter is required');
+      }
+
+      return validatedChapters;
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new Error('Invalid JSON format. Please check your JSON syntax.');
+      }
+      throw error;
+    }
+  };
+
+  const handleImportJson = () => {
+    setImportError(null);
+    
+    if (!jsonInput.trim()) {
+      setImportError('Please paste JSON data');
+      return;
+    }
+
+    try {
+      const importedChapters = validateAndParseJson(jsonInput);
+      
+      if (importedChapters) {
+        setFormData(prev => ({
+          ...prev,
+          chapters: importedChapters
+        }));
+        handleCloseImportModal();
+      }
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'Failed to import JSON');
+    }
   };
 
   // Function to analyze and create subsections for a chapter
@@ -1152,13 +1249,119 @@ export const EducationGenerator: React.FC = () => {
            ))}
          </div>
          
-         <button 
-           onClick={addChapter}
-           className="mt-4 w-full py-3 border border-dashed border-blue-300 rounded-lg text-blue-500 font-bold text-xs uppercase hover:bg-blue-50 transition-all flex items-center justify-center gap-2"
-         >
-           <Plus className="w-4 h-4" /> Add Chapter
-         </button>
+         <div className="mt-4 flex gap-2">
+           <button 
+             onClick={handleOpenImportModal}
+             className="flex-1 py-3 border border-blue-300 rounded-lg text-blue-600 font-bold text-xs uppercase hover:bg-blue-50 transition-all flex items-center justify-center gap-2 bg-white"
+           >
+             <FileJson className="w-4 h-4" /> Import JSON
+           </button>
+           <button 
+             onClick={addChapter}
+             className="flex-1 py-3 border border-dashed border-blue-300 rounded-lg text-blue-500 font-bold text-xs uppercase hover:bg-blue-50 transition-all flex items-center justify-center gap-2"
+           >
+             <Plus className="w-4 h-4" /> Add Chapter
+           </button>
+         </div>
       </div>
+
+      {/* JSON Import Modal */}
+      {isImportModalOpen && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-200">
+            {/* Modal Header */}
+            <div className="p-6 border-b border-gray-200 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 bg-blue-600 rounded-lg flex items-center justify-center">
+                  <FileJson className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-serif font-bold text-gray-900">Import Chapters from JSON</h3>
+                  <p className="text-sm text-gray-500 mt-1">Paste your JSON data to import chapters and subsections</p>
+                </div>
+              </div>
+              <button
+                onClick={handleCloseImportModal}
+                className="text-gray-400 hover:text-gray-600 p-2 hover:bg-gray-100 rounded-lg transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-6 space-y-4">
+              {/* JSON Format Example */}
+              <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
+                <div className="flex items-start gap-2 mb-2">
+                  <Info className="w-4 h-4 text-blue-600 mt-0.5 shrink-0" />
+                  <div className="flex-1">
+                    <h4 className="text-sm font-bold text-blue-900 mb-1">Expected JSON Format:</h4>
+                    <pre className="text-xs text-blue-800 bg-white p-3 rounded border border-blue-100 overflow-x-auto">
+{`[
+  {
+    "title": "Chapter Title",
+    "subsections": [
+      {
+        "title": "Subsection Title",
+        "content": "Subsection content..."
+      }
+    ]
+  }
+]`}
+                    </pre>
+                    <p className="text-xs text-blue-700 mt-2">
+                      Or use an object with a "chapters" array: <code className="bg-white px-1 rounded">{"{ \"chapters\": [...] }"}</code>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Error Message */}
+              {importError && (
+                <div className="bg-red-50 border border-red-200 rounded-lg p-4 flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                  <div className="flex-1">
+                    <h4 className="text-sm font-bold text-red-900 mb-1">Import Error</h4>
+                    <p className="text-sm text-red-700">{importError}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* JSON Input */}
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">
+                  JSON Data
+                </label>
+                <textarea
+                  value={jsonInput}
+                  onChange={(e) => {
+                    setJsonInput(e.target.value);
+                    setImportError(null);
+                  }}
+                  className="w-full h-64 font-mono text-sm bg-gray-50 border border-gray-300 rounded-lg p-4 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none resize-none"
+                  placeholder='Paste your JSON here...'
+                />
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-6 border-t border-gray-200 flex items-center justify-end gap-3">
+              <Button
+                variant="secondary"
+                onClick={handleCloseImportModal}
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleImportJson}
+                disabled={!jsonInput.trim()}
+              >
+                Import Chapters
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 

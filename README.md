@@ -51,6 +51,32 @@ npm install
 3. **Materials**: Optionally upload reference images or diagrams
 4. **Publisher**: Review and generate content for each chapter section, then export as PDF
 
+## Deployment
+
+### Cloud Run Deployment
+
+Deploy the backend server to Google Cloud Run for production use:
+
+```bash
+# Quick setup (Node.js script)
+npm run setup:cloudrun -- --project-id YOUR_PROJECT_ID \
+  --replicate-token YOUR_TOKEN \
+  --api-key YOUR_KEY
+
+# Or use bash script
+./setup-cloudrun.sh YOUR_PROJECT_ID us-central1 YOUR_TOKEN YOUR_KEY
+```
+
+See [SETUP.md](./SETUP.md) for detailed deployment instructions.
+
+The setup script automatically:
+- Enables required Google Cloud APIs
+- Creates and configures secrets
+- Builds and pushes Docker image
+- Deploys to Cloud Run with proper configuration
+
+After deployment, update your client's `VITE_API_BASE_URL` environment variable to point to the Cloud Run service URL.
+
 ## Technologies
 
 - React 19
@@ -58,7 +84,8 @@ npm install
 - Vite
 - Tailwind CSS
 - Google Gemini AI (for content generation)
-- Replicate FLUX.2 [max] (for image generation via backend proxy)
+- Replicate google/nano-banana-pro (for image generation via backend proxy)
 - Express.js (backend API server)
+- Google Cloud Run (for production deployment)
 - Browser Print API for PDF export (native, no dependencies)
 

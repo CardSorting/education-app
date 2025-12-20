@@ -1,16 +1,17 @@
 
-import { GoogleGenAI, Part } from "@google/genai";
 import { MODEL_NAMES } from "../constants";
 import { ImageAttachment } from "../types";
-import { cleanBase64 } from "../lib/file-utils";
 import { AsyncQueue } from "../lib/queue";
 
 // Initialize a queue for image generation tasks to ensure sequential processing
 const imageQueue = new AsyncQueue(1);
 
 // Backend API endpoint for image generation (proxy to Replicate)
-// Defaults to localhost:3001 for development
-const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 'http://localhost:3001';
+// Defaults to Cloud Run URL in production, localhost for development
+const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 
+  ((import.meta as any).env?.MODE === 'production' 
+    ? 'https://education-app-server-ko73eq7jya-uc.a.run.app'
+    : 'http://localhost:3001');
 
 // Helper for exponential backoff retries to handle transient errors or timeouts
 const withRetry = async <T>(fn: () => Promise<T>, retries = 2, delay = 2000): Promise<T> => {
@@ -26,9 +27,13 @@ const withRetry = async <T>(fn: () => Promise<T>, retries = 2, delay = 2000): Pr
   }
 };
 
+// Timeout for content generation (5 minutes - longer than image generation)
+const CONTENT_GENERATION_TIMEOUT = 5 * 60 * 1000; // 5 minutes
+
 /**
  * GENERIC LAYOUT GENERATOR
- * Handles structured content generation by accepting dynamic schemas and prompts.
+ * Handles structured content generation by calling the backend API.
+ * This prevents client-side timeouts and keeps API keys secure.
  */
 export const generateStructuredLayout = async <T>(
   transcript: string,
@@ -37,8 +42,6 @@ export const generateStructuredLayout = async <T>(
   schema: any,
   contextLabel: string = "CONTENT"
 ): Promise<T> => {
-  if (!process.env.API_KEY) throw new Error("API Key is missing");
-
   // Log transcript length for debugging
   const transcriptLength = transcript.length;
   console.log(`[generateStructuredLayout] Processing transcript: ${transcriptLength.toLocaleString()} characters`);
@@ -48,46 +51,100 @@ export const generateStructuredLayout = async <T>(
   }
 
   return withRetry(async () => {
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-    
-    const imageParts: Part[] = images.map((img) => ({
-      inlineData: {
-        data: cleanBase64(img.base64),
-        mimeType: img.mimeType,
-      },
-    }));
+    console.log('[generateStructuredLayout] Calling backend API for content generation...');
 
-    const textPart: Part = {
-      text: `${contextLabel}:\n${transcript}\n\nPlease generate the JSON layout plan.`,
-    };
-
-    const response = await ai.models.generateContent({
-      model: MODEL_NAMES.COMPLEX_TASK,
-      contents: {
-        role: 'user',
-        parts: [...imageParts, textPart],
-      },
-      config: {
-        systemInstruction: systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: schema
-      },
-    });
-
-    if (response.text) {
-      // Sanitize: Remove markdown code blocks if present
-      const jsonString = response.text.replace(/```json\n?|```/g, '').trim();
-      try {
-        return JSON.parse(jsonString) as T;
-      } catch (e) {
-        console.error("JSON Parse Error", e);
-        throw new Error("Received malformed JSON from AI");
+    // Call backend API to generate content
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(
+        `${API_BASE_URL}/api/generate-content`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            transcript,
+            images: images.map(img => ({
+              base64: img.base64,
+              mimeType: img.mimeType,
+            })),
+            systemInstruction,
+            schema,
+            contextLabel,
+            model: MODEL_NAMES.COMPLEX_TASK,
+          }),
+        },
+        CONTENT_GENERATION_TIMEOUT
+      );
+    } catch (error: any) {
+      // Handle network errors, timeouts, and aborted requests
+      if (error.name === 'AbortError' || error.message?.includes('aborted')) {
+        console.warn('[generateStructuredLayout] Request was aborted');
+        throw new Error('Content generation request was cancelled.');
       }
+      if (error.message?.includes('timeout')) {
+        console.error('[generateStructuredLayout] Request timed out');
+        throw new Error('Content generation timed out. The server may still be processing the request.');
+      }
+      throw error;
+    }
+
+    if (!response.ok) {
+      let errorData;
+      try {
+        errorData = await response.json();
+      } catch (e) {
+        errorData = { error: `HTTP ${response.status}: ${response.statusText}` };
+      }
+      const errorMessage = errorData.error || errorData.message || `HTTP error! status: ${response.status}`;
+      console.error('[generateStructuredLayout] API error:', errorMessage, errorData);
+      throw new Error(errorMessage);
+    }
+
+    const data = await response.json();
+    
+    if (!data.content) {
+      console.error('[generateStructuredLayout] Response missing content:', JSON.stringify(data));
+      throw new Error('No content returned from API');
     }
     
-    throw new Error("Failed to generate layout plan");
+    console.log('[generateStructuredLayout] Content generated successfully');
+    return data.content as T;
   });
 };
+
+// Timeout for image generation (10 minutes to allow for server's 9 minute max wait time + buffer)
+const IMAGE_GENERATION_TIMEOUT = 10 * 60 * 1000; // 10 minutes
+// Timeout for fetching the generated image
+const IMAGE_FETCH_TIMEOUT = 30 * 1000; // 30 seconds
+
+/**
+ * Helper to create a fetch with timeout
+ */
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeout: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeout);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    return response;
+  } catch (error: any) {
+    clearTimeout(timeoutId);
+    if (error.name === 'AbortError') {
+      throw new Error(`Request timeout after ${timeout}ms`);
+    }
+    throw error;
+  }
+}
 
 /**
  * GENERIC VISUAL ASSET GENERATOR
@@ -115,21 +172,43 @@ export const generateVisualAsset = async (
 
     const replicateAspectRatio = aspectRatioMap[aspectRatio] || '1:1';
 
-    // Call backend API to generate image using Replicate FLUX.2 [max]
-    const response = await fetch(`${API_BASE_URL}/api/generate-image`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        prompt: fullPrompt,
-        aspectRatio: replicateAspectRatio,
-        resolution: "1 MP",
-        outputFormat: "webp",
-        outputQuality: 80,
-        safetyTolerance: 2,
-      }),
-    });
+    console.log('[generateVisualAsset] Starting image generation request...');
+
+    // Call backend API to generate image using google/nano-banana-pro
+    // Use timeout to prevent hanging indefinitely
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(
+        `${API_BASE_URL}/api/generate-image`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            prompt: fullPrompt,
+            aspectRatio: replicateAspectRatio,
+            resolution: "1 MP",
+            outputFormat: "webp",
+            outputQuality: 80,
+            safetyTolerance: 2,
+          }),
+        },
+        IMAGE_GENERATION_TIMEOUT
+      );
+    } catch (error: any) {
+      // Handle network errors, timeouts, and aborted requests
+      if (error.name === 'AbortError' || error.message?.includes('aborted')) {
+        console.warn('[generateVisualAsset] Request was aborted (possibly due to HMR or navigation)');
+        throw new Error('Image generation request was cancelled. This may happen during page reloads in development.');
+      }
+      if (error.message?.includes('timeout')) {
+        console.error('[generateVisualAsset] Request timed out');
+        throw new Error('Image generation timed out. The server may still be processing the request.');
+      }
+      // Re-throw other errors
+      throw error;
+    }
 
     if (!response.ok) {
       let errorData;
@@ -157,8 +236,11 @@ export const generateVisualAsset = async (
       throw new Error(`No image URL returned from API. Response: ${JSON.stringify(data)}`);
     }
 
+    console.log('[generateVisualAsset] Image generated, fetching from URL...');
+
     // Fetch the image from the URL and convert to data URL for compatibility
-    const imageResponse = await fetch(imageUrl);
+    // Use timeout for image fetch as well
+    const imageResponse = await fetchWithTimeout(imageUrl, {}, IMAGE_FETCH_TIMEOUT);
     if (!imageResponse.ok) {
       throw new Error(`Failed to fetch generated image: ${imageResponse.statusText}`);
     }
@@ -172,6 +254,7 @@ export const generateVisualAsset = async (
     // Determine MIME type from blob or default to webp
     const mimeType = imageBlob.type || 'image/webp';
 
+    console.log('[generateVisualAsset] Image successfully converted to data URL');
     return `data:${mimeType};base64,${imageBase64}`;
   }));
 };
