@@ -184,6 +184,60 @@ function isValidUrl(url: string): boolean {
   }
 }
 
+// Recursively search for URL strings in nested objects/arrays
+function findUrlInObject(obj: any, visited = new Set()): string | null {
+  if (obj === null || obj === undefined) {
+    return null;
+  }
+
+  // Prevent circular references
+  if (typeof obj === 'object' && visited.has(obj)) {
+    return null;
+  }
+  if (typeof obj === 'object') {
+    visited.add(obj);
+  }
+
+  // If it's a string, check if it's a valid URL
+  if (typeof obj === 'string') {
+    if (isValidUrl(obj)) {
+      return obj;
+    }
+    return null;
+  }
+
+  // If it's an array, check each element
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const url = findUrlInObject(item, visited);
+      if (url) return url;
+    }
+    return null;
+  }
+
+  // If it's an object, check all properties
+  if (typeof obj === 'object') {
+    // Check common URL property names first
+    const urlKeys = ['output', 'url', 'image', 'imageUrl', 'file', 'fileUrl', 'image_url', 'file_url'];
+    for (const key of urlKeys) {
+      if (key in obj) {
+        const url = findUrlInObject(obj[key], visited);
+        if (url) return url;
+      }
+    }
+    
+    // Then check all other properties
+    for (const key in obj) {
+      if (!urlKeys.includes(key) && obj.hasOwnProperty(key)) {
+        const url = findUrlInObject(obj[key], visited);
+        if (url) return url;
+      }
+    }
+  }
+
+  return null;
+}
+
 // Check if error is a network/connection error
 function isNetworkError(error: any): boolean {
   const message = error?.message?.toLowerCase() || '';
@@ -515,62 +569,48 @@ app.post('/api/generate-image', async (req, res) => {
     
     console.log(`[${requestId}] Extracting image URL. Output type: ${typeof output}`);
     
-    if (typeof output === 'string') {
-      // Direct string URL
+    // First, try direct string
+    if (typeof output === 'string' && isValidUrl(output)) {
       imageUrl = output;
     } else if (typeof output === 'object' && output !== null) {
       console.log(`[${requestId}] Output keys:`, Object.keys(output));
       
       // Check if it's a prediction object with an 'output' property (most common case)
-      if (typeof (output as any).output === 'string') {
+      if (typeof (output as any).output === 'string' && isValidUrl((output as any).output)) {
         imageUrl = (output as any).output;
       } else if (Array.isArray((output as any).output) && (output as any).output.length > 0) {
         // Output might be an array
         const firstItem = (output as any).output[0];
-        if (typeof firstItem === 'string') {
+        if (typeof firstItem === 'string' && isValidUrl(firstItem)) {
           imageUrl = firstItem;
         }
       } else if (typeof (output as any).url === 'function') {
         // Check if output has a url() method
         try {
           const urlResult = (output as any).url();
-          if (urlResult instanceof Promise) {
-            imageUrl = await urlResult;
-          } else if (typeof urlResult === 'string') {
-            imageUrl = urlResult;
+          const resolvedResult = urlResult instanceof Promise ? await urlResult : urlResult;
+          if (typeof resolvedResult === 'string' && isValidUrl(resolvedResult)) {
+            imageUrl = resolvedResult;
           }
         } catch (error) {
           console.error(`[${requestId}] Error calling url() method:`, error);
         }
-      } else if (typeof (output as any).url === 'string') {
+      } else if (typeof (output as any).url === 'string' && isValidUrl((output as any).url)) {
         imageUrl = (output as any).url;
       } else if (Array.isArray(output) && output.length > 0) {
         // Sometimes the result itself is an array
         const firstItem = output[0];
-        if (typeof firstItem === 'string') {
+        if (typeof firstItem === 'string' && isValidUrl(firstItem)) {
           imageUrl = firstItem;
         }
-      } else {
-        // Try common property names as fallback
-        const urlKeys = ['output', 'url', 'image', 'imageUrl', 'file', 'fileUrl'];
-        for (const key of urlKeys) {
-          const value = (output as any)[key];
-          if (typeof value === 'string') {
-            imageUrl = value;
-            break;
-          }
-          if (typeof value === 'function') {
-            try {
-              const funcResult = value();
-              const resolvedResult = funcResult instanceof Promise ? await funcResult : funcResult;
-              if (typeof resolvedResult === 'string') {
-                imageUrl = resolvedResult;
-                break;
-              }
-            } catch (e) {
-              // Continue to next key
-            }
-          }
+      }
+      
+      // If still not found, use recursive search as fallback
+      if (!imageUrl) {
+        const foundUrl = findUrlInObject(output);
+        if (foundUrl) {
+          imageUrl = foundUrl;
+          console.log(`[${requestId}] Found URL using recursive search`);
         }
       }
     }
@@ -578,21 +618,20 @@ app.post('/api/generate-image', async (req, res) => {
     // Ensure imageUrl is a string
     if (!imageUrl || typeof imageUrl !== 'string') {
       console.error(`[${requestId}] Could not extract image URL from output`);
-      console.error(`[${requestId}] Output:`, output);
-      console.error(`[${requestId}] Output type:`, typeof output);
-      console.error(`[${requestId}] imageUrl value:`, imageUrl, `type:`, typeof imageUrl);
+      console.error(`[${requestId}] Output type: ${typeof output}`);
       if (typeof output === 'object' && output !== null) {
         console.error(`[${requestId}] Output keys:`, Object.keys(output));
         // Try to inspect the output more deeply
         try {
-          console.error(`[${requestId}] Output stringified:`, JSON.stringify(output, null, 2));
+          const outputStr = JSON.stringify(output, null, 2);
+          console.error(`[${requestId}] Output stringified (first 2000 chars):`, outputStr.substring(0, 2000));
         } catch (e) {
           console.error(`[${requestId}] Could not stringify output:`, e);
         }
       }
       return res.status(500).json({ 
         error: 'Could not extract image URL from Replicate response',
-        details: `Output type: ${typeof output}, imageUrl type: ${typeof imageUrl}`,
+        details: `Output type: ${typeof output}`,
         requestId,
         outputStructure: typeof output === 'object' && output !== null ? Object.keys(output) : 'N/A'
       });
