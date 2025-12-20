@@ -510,20 +510,49 @@ app.post('/api/generate-image', async (req, res) => {
     }
 
     // Extract image URL from output
-    // google/nano-banana-pro returns an object with url() method
+    // google/nano-banana-pro returns a prediction object with an 'output' property that is a string URL
     let imageUrl: string | undefined;
     
     console.log(`[${requestId}] Extracting image URL. Output type: ${typeof output}`);
     
-    if (typeof output === 'object' && output !== null) {
-      // Check if output has a url() method
-      if (typeof (output as any).url === 'function') {
-        imageUrl = (output as any).url();
+    if (typeof output === 'string') {
+      // Direct string URL
+      imageUrl = output;
+    } else if (typeof output === 'object' && output !== null) {
+      console.log(`[${requestId}] Output keys:`, Object.keys(output));
+      
+      // Check if it's a prediction object with an 'output' property (most common case)
+      if (typeof (output as any).output === 'string') {
+        imageUrl = (output as any).output;
+      } else if (Array.isArray((output as any).output) && (output as any).output.length > 0) {
+        // Output might be an array
+        const firstItem = (output as any).output[0];
+        if (typeof firstItem === 'string') {
+          imageUrl = firstItem;
+        }
+      } else if (typeof (output as any).url === 'function') {
+        // Check if output has a url() method
+        try {
+          const urlResult = (output as any).url();
+          if (urlResult instanceof Promise) {
+            imageUrl = await urlResult;
+          } else if (typeof urlResult === 'string') {
+            imageUrl = urlResult;
+          }
+        } catch (error) {
+          console.error(`[${requestId}] Error calling url() method:`, error);
+        }
       } else if (typeof (output as any).url === 'string') {
         imageUrl = (output as any).url;
+      } else if (Array.isArray(output) && output.length > 0) {
+        // Sometimes the result itself is an array
+        const firstItem = output[0];
+        if (typeof firstItem === 'string') {
+          imageUrl = firstItem;
+        }
       } else {
-        // Try common property names
-        const urlKeys = ['url', 'image', 'imageUrl', 'output', 'file', 'fileUrl'];
+        // Try common property names as fallback
+        const urlKeys = ['output', 'url', 'image', 'imageUrl', 'file', 'fileUrl'];
         for (const key of urlKeys) {
           const value = (output as any)[key];
           if (typeof value === 'string') {
@@ -531,39 +560,60 @@ app.post('/api/generate-image', async (req, res) => {
             break;
           }
           if (typeof value === 'function') {
-            imageUrl = value();
-            break;
+            try {
+              const funcResult = value();
+              const resolvedResult = funcResult instanceof Promise ? await funcResult : funcResult;
+              if (typeof resolvedResult === 'string') {
+                imageUrl = resolvedResult;
+                break;
+              }
+            } catch (e) {
+              // Continue to next key
+            }
           }
         }
       }
-    } else if (typeof output === 'string') {
-      imageUrl = output;
     }
 
-    if (!imageUrl) {
-      console.error(`[${requestId}] Could not extract image URL from output:`, JSON.stringify(output, null, 2));
+    // Ensure imageUrl is a string
+    if (!imageUrl || typeof imageUrl !== 'string') {
+      console.error(`[${requestId}] Could not extract image URL from output`);
+      console.error(`[${requestId}] Output:`, output);
+      console.error(`[${requestId}] Output type:`, typeof output);
+      console.error(`[${requestId}] imageUrl value:`, imageUrl, `type:`, typeof imageUrl);
+      if (typeof output === 'object' && output !== null) {
+        console.error(`[${requestId}] Output keys:`, Object.keys(output));
+        // Try to inspect the output more deeply
+        try {
+          console.error(`[${requestId}] Output stringified:`, JSON.stringify(output, null, 2));
+        } catch (e) {
+          console.error(`[${requestId}] Could not stringify output:`, e);
+        }
+      }
       return res.status(500).json({ 
         error: 'Could not extract image URL from Replicate response',
-        details: `Output type: ${typeof output}`,
+        details: `Output type: ${typeof output}, imageUrl type: ${typeof imageUrl}`,
         requestId,
         outputStructure: typeof output === 'object' && output !== null ? Object.keys(output) : 'N/A'
       });
     }
     
-    console.log(`[${requestId}] Extracted image URL: ${imageUrl.substring(0, 100)}...`);
+    // Ensure imageUrl is a valid string before using substring
+    const urlString = String(imageUrl);
+    console.log(`[${requestId}] Extracted image URL: ${urlString.substring(0, Math.min(100, urlString.length))}...`);
 
-    // Validate URL format
-    if (!isValidUrl(imageUrl)) {
-      console.error(`[${requestId}] Invalid URL format: ${imageUrl}`);
+    // Validate URL format (use urlString to ensure it's a string)
+    if (!isValidUrl(urlString)) {
+      console.error(`[${requestId}] Invalid URL format: ${urlString}`);
       return res.status(500).json({ 
         error: 'Invalid image URL format returned from Replicate',
         requestId,
-        url: imageUrl.substring(0, 100)
+        url: urlString.substring(0, Math.min(100, urlString.length))
       });
     }
 
     const duration = Date.now() - startTime;
-    console.log(`[${requestId}] Successfully generated image in ${duration}ms: ${imageUrl.substring(0, 100)}...`);
+    console.log(`[${requestId}] Successfully generated image in ${duration}ms: ${urlString.substring(0, Math.min(100, urlString.length))}...`);
     
     // Try to send response even if client disconnected (they might reconnect)
     // Only skip if response was already sent
@@ -572,7 +622,7 @@ app.post('/api/generate-image', async (req, res) => {
         console.warn(`[${requestId}] Client was disconnected, but attempting to send response anyway`);
       }
       res.json({ 
-        imageUrl,
+        imageUrl: urlString,
         requestId,
         duration: `${duration}ms`
       });
