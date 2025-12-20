@@ -17,20 +17,32 @@ A standalone application for generating comprehensive educational curriculum mat
 npm install
 ```
 
-2. Create a `.env` file in the root directory with your Gemini API key:
+2. Create a `.env` file in the root directory with your API keys:
    - Copy `.env.example` to `.env`: `cp .env.example .env`
    - Or create `.env` manually with:
    ```
-   GEMINI_API_KEY=your_api_key_here
+   GEMINI_API_KEY=your_gemini_api_key_here
+   REPLICATE_API_TOKEN=your_replicate_api_token_here
    ```
-   - Get your API key from: https://aistudio.google.com/app/apikey
+   - Get your Gemini API key from: https://aistudio.google.com/app/apikey
+   - Get your Replicate API token from: https://replicate.com/account/api-tokens
 
-3. Start the development server:
-```bash
-npm run dev
-```
+3. Start the development servers:
+   - **Option 1**: Run both frontend and backend together:
+   ```bash
+   npm run dev:all
+   ```
+   - **Option 2**: Run them separately (in two terminals):
+   ```bash
+   # Terminal 1: Backend server
+   npm run dev:server
+   
+   # Terminal 2: Frontend
+   npm run dev
+   ```
 
 4. Open your browser to `http://localhost:3000`
+   - The backend API server runs on `http://localhost:3001`
 
 ## Usage
 
@@ -45,6 +57,8 @@ npm run dev
 - TypeScript
 - Vite
 - Tailwind CSS
-- Google Gemini AI
+- Google Gemini AI (for content generation)
+- Replicate FLUX.2 [max] (for image generation via backend proxy)
+- Express.js (backend API server)
 - Browser Print API for PDF export (native, no dependencies)
 
