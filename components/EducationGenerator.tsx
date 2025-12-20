@@ -258,8 +258,25 @@ export const EducationGenerator: React.FC = () => {
     onStatusChange: (status) => {
       // Optional: Add observability/metrics tracking here
       // Could integrate with analytics, monitoring services, etc.
+      console.log('[SectionQueue] Status update:', {
+        queued: status.queued,
+        active: status.active,
+        completed: status.metrics.completedTasks,
+        failed: status.metrics.failedTasks,
+        total: status.metrics.totalTasks,
+      });
+      
       if (status.active === 0 && status.queued === 0) {
         console.log('[SectionQueue] Queue drained - all tasks completed');
+        
+        // Calculate final progress
+        const currentLayout = stateRef.current.layout;
+        if (currentLayout) {
+          const progress = calculateQueueProgress(currentLayout, completedSectionsRef.current);
+          console.log(
+            `[SectionQueue] Final progress: ${progress.completed}/${progress.total} sections (${progress.percentage}%)`
+          );
+        }
       }
     },
   });

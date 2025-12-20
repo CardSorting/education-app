@@ -51,6 +51,9 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
 
   private taskDurations: number[] = [];
   private readonly MAX_DURATION_SAMPLES = 100;
+  private metricsCache: QueueMetrics | null = null;
+  private metricsDirty = true;
+  private durationWriteIndex = 0; // For circular buffer
 
   constructor(handler: TaskHandler<T>, config: QueueConfig = {}) {
     super();
@@ -92,8 +95,8 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
     };
 
     if (this.config.priority) {
-      // Insert in priority order (higher priority first)
-      const insertIndex = this.queue.findIndex((t) => (t.priority ?? 0) < priority);
+      // Optimized priority insertion using binary search for O(log n) instead of O(n)
+      const insertIndex = this.binarySearchInsertIndex(priority);
       if (insertIndex === -1) {
         this.queue.push(task);
       } else {
@@ -104,7 +107,7 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
     }
 
     this.metrics.totalTasks++;
-    this.updateMetrics();
+    this.metricsDirty = true; // Mark metrics as dirty
 
     this.emit('taskAdded', task.id, data);
     this.process();
@@ -139,7 +142,7 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
     if (index >= 0) {
       const task = this.queue[index];
       this.queue.splice(index, 1);
-      this.updateMetrics();
+      this.metricsDirty = true; // Mark metrics as dirty
       return true;
     }
     return false;
@@ -156,7 +159,7 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
       task.cancelled = true;
       this.queue.splice(queueIndex, 1);
       this.emit('taskCancelled', taskId);
-      this.updateMetrics();
+      this.metricsDirty = true; // Mark metrics as dirty
       return true;
     }
 
@@ -165,11 +168,11 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
     if (active) {
       active.task.cancelled = true;
       active.controller.abort();
-        this.activeTasks.delete(taskId);
-        this.emit('taskCancelled', taskId);
-        this.updateMetrics();
-        this.process(); // Process next task
-        return true;
+      this.activeTasks.delete(taskId);
+      this.emit('taskCancelled', taskId);
+      this.metricsDirty = true; // Mark metrics as dirty
+      this.process(); // Process next task
+      return true;
     }
 
     return false;
@@ -179,6 +182,7 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
    * Get queue status with metrics
    */
   public getStatus(): QueueStatus {
+    this.ensureMetricsUpdated();
     return {
       queued: this.queue.length,
       active: this.activeTasks.size,
@@ -249,17 +253,35 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
   }
 
   private updateMetrics(): void {
+    // Mark metrics as dirty for lazy evaluation
+    this.metricsDirty = true;
+  }
+
+  /**
+   * Lazy evaluation of metrics - only recalculates when needed
+   */
+  private ensureMetricsUpdated(): void {
+    if (!this.metricsDirty && this.metricsCache) {
+      return;
+    }
 
     // Calculate average task duration
     if (this.taskDurations.length > 0) {
       const sum = this.taskDurations.reduce((a, b) => a + b, 0);
       this.metrics.averageTaskDuration = sum / this.taskDurations.length;
+    } else {
+      this.metrics.averageTaskDuration = 0;
     }
 
-    // Calculate throughput (tasks per second over last minute)
+    // Calculate throughput (tasks per second)
     if (this.metrics.completedTasks > 0 && this.metrics.averageTaskDuration > 0) {
       this.metrics.currentThroughput = 1000 / this.metrics.averageTaskDuration;
+    } else {
+      this.metrics.currentThroughput = 0;
     }
+
+    this.metricsCache = { ...this.metrics };
+    this.metricsDirty = false;
   }
 
   private process(): void {
@@ -288,6 +310,44 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
       this.executeTask(task).catch((err) => {
         console.error('[InMemoryQueue] Critical queue error', err);
         this.emit('error', err instanceof Error ? err : new Error(String(err)));
+        this.checkDrain();
+      });
+    }
+  }
+
+  /**
+   * Binary search for priority queue insertion (O(log n) instead of O(n))
+   */
+  private binarySearchInsertIndex(priority: number): number {
+    let left = 0;
+    let right = this.queue.length;
+
+    while (left < right) {
+      const mid = Math.floor((left + right) / 2);
+      const midPriority = this.queue[mid].priority ?? 0;
+      
+      if (midPriority < priority) {
+        right = mid;
+      } else {
+        left = mid + 1;
+      }
+    }
+
+    return left < this.queue.length ? left : -1;
+  }
+
+  /**
+   * Check if queue is drained and emit drain event if so
+   * Uses a flag to prevent multiple drain events in the same event cycle
+   */
+  private drainEmitted = false;
+  private checkDrain(): void {
+    if (this.activeTasks.size === 0 && this.queue.length === 0 && !this.isShuttingDown && !this.drainEmitted) {
+      this.drainEmitted = true;
+      this.emit('drain');
+      // Reset flag after a microtask to allow new drain events in next cycle
+      Promise.resolve().then(() => {
+        this.drainEmitted = false;
       });
     }
   }
@@ -303,12 +363,13 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
         controller.abort();
         this.activeTasks.delete(task.id);
         this.metrics.failedTasks++;
-        this.updateMetrics();
+        this.metricsDirty = true; // Mark metrics as dirty
 
         const error = new TaskTimeoutError(task.id, this.config.timeout!);
         this.emit('taskTimeout', task.id);
         this.emit('taskFailed', task.id, error);
         this.process();
+        this.checkDrain();
       }, this.config.timeout);
     }
 
@@ -330,27 +391,30 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
 
       // Update metrics
       this.metrics.completedTasks++;
-      this.taskDurations.push(duration);
-      if (this.taskDurations.length > this.MAX_DURATION_SAMPLES) {
-        this.taskDurations.shift();
+      // Use circular buffer pattern for efficient duration tracking (O(1) instead of O(n) shift)
+      if (this.taskDurations.length < this.MAX_DURATION_SAMPLES) {
+        this.taskDurations.push(duration);
+      } else {
+        // Circular buffer: overwrite oldest entry
+        this.taskDurations[this.durationWriteIndex] = duration;
+        this.durationWriteIndex = (this.durationWriteIndex + 1) % this.MAX_DURATION_SAMPLES;
       }
-      this.updateMetrics();
+      this.metricsDirty = true; // Mark metrics as dirty
 
       this.emit('taskCompleted', task.id, duration);
       this.process();
 
-      // Check for drain
-      if (this.activeTasks.size === 0 && this.queue.length === 0) {
-        this.emit('drain');
-      }
+      // Check for drain after processing
+      this.checkDrain();
     } catch (error) {
       if (timeoutId) clearTimeout(timeoutId);
 
       // Check if cancelled
       if (controller.signal.aborted || task.cancelled) {
         this.activeTasks.delete(task.id);
-        this.updateMetrics();
+        this.metricsDirty = true; // Mark metrics as dirty
         this.process();
+        this.checkDrain();
         return;
       }
 
@@ -358,8 +422,12 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
 
       // Retry logic
       if (task.retries < this.config.maxRetries && !this.isShuttingDown) {
+        // Remove from active tasks since this execution attempt is done
+        this.activeTasks.delete(task.id);
+        
         task.retries++;
         this.metrics.retriedTasks++;
+        this.metricsDirty = true; // Mark metrics as dirty
 
         // Exponential backoff with jitter
         const baseDelay = this.config.retryDelay * Math.pow(2, task.retries - 1);
@@ -373,16 +441,24 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
           if (!task.cancelled && !this.isShuttingDown) {
             this.queue.push(task);
             this.process();
+            this.checkDrain();
+          } else {
+            // Task was cancelled or queue is shutting down, check drain
+            this.checkDrain();
           }
         }, delay);
+        
+        // Check drain immediately since task is no longer active
+        this.checkDrain();
       } else {
         // Max retries reached or shutting down
         this.activeTasks.delete(task.id);
         this.metrics.failedTasks++;
-        this.updateMetrics();
+        this.metricsDirty = true; // Mark metrics as dirty
 
         this.emit('taskFailed', task.id, err);
         this.process();
+        this.checkDrain();
       }
     }
   }
@@ -392,13 +468,14 @@ export class InMemoryQueue<T> extends TypedEventEmitter<QueueEventMap<T> & { [ke
    */
   public clear(): void {
     this.queue = [];
-    this.updateMetrics();
+    this.metricsDirty = true; // Mark metrics as dirty
   }
 
   /**
-   * Get metrics
+   * Get metrics (with lazy evaluation)
    */
   public getMetrics(): QueueMetrics {
+    this.ensureMetricsUpdated();
     return { ...this.metrics };
   }
 }

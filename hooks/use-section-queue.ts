@@ -151,6 +151,11 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         console.warn(`[useSectionQueue] Content generation task retried: ${taskId} (attempt ${attempt})`, error);
         updateStatus();
       });
+
+      contentQueueRef.current.on('drain', () => {
+        console.log('[useSectionQueue] Content queue drained - all tasks completed');
+        updateStatusImmediate(); // Immediate update for drain events
+      });
     }
 
     // Visual generation queue - can process 2 at a time
@@ -206,11 +211,25 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         console.error(`[useSectionQueue] Visual generation task failed: ${taskId}`, error);
         updateStatus();
       });
+
+      visualQueueRef.current.on('drain', () => {
+        console.log('[useSectionQueue] Visual queue drained - all tasks completed');
+        updateStatusImmediate(); // Immediate update for drain events
+      });
     }
 
-    // Status update helper
+    // Status update helper with debouncing to reduce excessive re-renders
+    let statusUpdateTimeout: ReturnType<typeof setTimeout> | null = null;
     const updateStatus = () => {
-      if (onStatusChange) {
+      if (!onStatusChange) return;
+      
+      // Debounce status updates to avoid excessive re-renders
+      // Update immediately for drain events, debounce others
+      if (statusUpdateTimeout) {
+        clearTimeout(statusUpdateTimeout);
+      }
+      
+      statusUpdateTimeout = setTimeout(() => {
         const contentStatus = contentQueueRef.current?.getStatus();
         const visualStatus = visualQueueRef.current?.getStatus();
         
@@ -230,11 +249,45 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
             },
           });
         }
+        statusUpdateTimeout = null;
+      }, 100); // Debounce to 100ms
+    };
+    
+    // Immediate status update for critical events (drain)
+    const updateStatusImmediate = () => {
+      if (statusUpdateTimeout) {
+        clearTimeout(statusUpdateTimeout);
+        statusUpdateTimeout = null;
+      }
+      
+      const contentStatus = contentQueueRef.current?.getStatus();
+      const visualStatus = visualQueueRef.current?.getStatus();
+      
+      if (contentStatus && visualStatus && onStatusChange) {
+        onStatusChange({
+          queued: contentStatus.queued + visualStatus.queued,
+          active: contentStatus.active + visualStatus.active,
+          isShuttingDown: contentStatus.isShuttingDown || visualStatus.isShuttingDown,
+          metrics: {
+            totalTasks: contentStatus.metrics.totalTasks + visualStatus.metrics.totalTasks,
+            completedTasks: contentStatus.metrics.completedTasks + visualStatus.metrics.completedTasks,
+            failedTasks: contentStatus.metrics.failedTasks + visualStatus.metrics.failedTasks,
+            retriedTasks: contentStatus.metrics.retriedTasks + visualStatus.metrics.retriedTasks,
+            averageTaskDuration: (contentStatus.metrics.averageTaskDuration + visualStatus.metrics.averageTaskDuration) / 2,
+            currentThroughput: contentStatus.metrics.currentThroughput + visualStatus.metrics.currentThroughput,
+          },
+        });
       }
     };
 
     // Cleanup on unmount
     return () => {
+      // Clear any pending status updates
+      if (statusUpdateTimeout) {
+        clearTimeout(statusUpdateTimeout);
+        statusUpdateTimeout = null;
+      }
+      
       // Save references and clear refs immediately to prevent new code from using shutting-down queues
       const oldContentQueue = contentQueueRef.current;
       const oldVisualQueue = visualQueueRef.current;
