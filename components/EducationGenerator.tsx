@@ -813,9 +813,9 @@ export const EducationGenerator: React.FC = () => {
 
   // Set up visual generation handler
   useEffect(() => {
-    const visualHandler = async (mIdx: number, sIdx: number, prompt: string, styleModifier: string): Promise<string> => {
+    const visualHandler = async (mIdx: number, sIdx: number, prompt: string, styleModifier: string, signal?: AbortSignal): Promise<string> => {
       console.log(`[visualHandler] Starting visual generation for ${mIdx}-${sIdx}...`);
-      const assetUrl = await generateVisualAsset(prompt, styleModifier, '4:3');
+      const assetUrl = await generateVisualAsset(prompt, styleModifier, '4:3', signal);
       console.log(`[visualHandler] Image generated successfully for ${mIdx}-${sIdx}`);
       return assetUrl;
     };

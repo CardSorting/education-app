@@ -76,7 +76,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
 
   // Store handlers to avoid recreating queues unnecessarily
   const contentHandlerRef = useRef<((task: SectionGenerationTask) => Promise<SectionContentData>) | null>(null);
-  const visualHandlerRef = useRef<((mIdx: number, sIdx: number, prompt: string, styleModifier: string) => Promise<string>) | null>(null);
+  const visualHandlerRef = useRef<((mIdx: number, sIdx: number, prompt: string, styleModifier: string, signal?: AbortSignal) => Promise<string>) | null>(null);
 
   // Initialize queues with proper handlers
   useEffect(() => {
@@ -174,7 +174,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
           return;
         }
 
-        const imageUrl = await visualHandlerRef.current(mIdx, sIdx, prompt, styleModifier);
+        const imageUrl = await visualHandlerRef.current(mIdx, sIdx, prompt, styleModifier, signal);
         
         // Check cancellation again
         if (signal?.aborted) {
@@ -198,7 +198,9 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         maxRetries: 2,
         retryDelay: 2000,
         maxQueueSize: 50,
-        timeout: 420000, // 7 minutes timeout for visual generation (server max 5min + buffer)
+        timeout: 0, // No queue timeout - rely on fetch timeout in generateVisualAsset (IMAGE_GENERATION_TIMEOUT = 10min)
+        // The fetch layer handles timeouts properly, and AbortSignal allows cancellation when needed.
+        // Visual failures are non-blocking, so tasks can run as long as the fetch timeout allows.
         retryJitter: 0.1,
       });
 
@@ -425,7 +427,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
    * Set the visual generation handler
    * This should be called once when the component mounts with the actual generation logic
    */
-  const setVisualHandler = useCallback((handler: (mIdx: number, sIdx: number, prompt: string, styleModifier: string) => Promise<string>) => {
+  const setVisualHandler = useCallback((handler: (mIdx: number, sIdx: number, prompt: string, styleModifier: string, signal?: AbortSignal) => Promise<string>) => {
     visualHandlerRef.current = handler;
     // Queue is already initialized with the wrapper handler
     // The wrapper will call this handler when tasks are processed

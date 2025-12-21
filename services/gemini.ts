@@ -120,15 +120,33 @@ const IMAGE_GENERATION_TIMEOUT = 10 * 60 * 1000; // 10 minutes
 const IMAGE_FETCH_TIMEOUT = 30 * 1000; // 30 seconds
 
 /**
- * Helper to create a fetch with timeout
+ * Helper to create a fetch with timeout and optional abort signal
  */
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  timeout: number
+  timeout: number,
+  abortSignal?: AbortSignal
 ): Promise<Response> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
+
+  // Combine abort signals if provided
+  let onAbort: (() => void) | null = null;
+  if (abortSignal) {
+    // If the external signal is already aborted, abort immediately
+    if (abortSignal.aborted) {
+      clearTimeout(timeoutId);
+      throw new Error('Request was aborted');
+    }
+    
+    // Listen to external abort signal and abort our controller when it fires
+    onAbort = () => {
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
+    abortSignal.addEventListener('abort', onAbort);
+  }
 
   try {
     const response = await fetch(url, {
@@ -136,10 +154,19 @@ async function fetchWithTimeout(
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
+    if (abortSignal && onAbort) {
+      abortSignal.removeEventListener('abort', onAbort);
+    }
     return response;
   } catch (error: any) {
     clearTimeout(timeoutId);
-    if (error.name === 'AbortError') {
+    if (abortSignal && onAbort) {
+      abortSignal.removeEventListener('abort', onAbort);
+    }
+    if (error.name === 'AbortError' || controller.signal.aborted) {
+      if (abortSignal?.aborted) {
+        throw new Error('Request was aborted');
+      }
       throw new Error(`Request timeout after ${timeout}ms`);
     }
     throw error;
@@ -154,7 +181,8 @@ async function fetchWithTimeout(
 export const generateVisualAsset = async (
   prompt: string,
   styleModifier: string = "",
-  aspectRatio: '1:1' | '3:4' | '4:3' | '16:9' | '9:16' = '1:1'
+  aspectRatio: '1:1' | '3:4' | '4:3' | '16:9' | '9:16' = '1:1',
+  abortSignal?: AbortSignal
 ): Promise<string> => {
   // Queue image generation to prevent overwhelming the model/browser
   return imageQueue.add(() => withRetry(async () => {
@@ -178,6 +206,11 @@ export const generateVisualAsset = async (
     // Use timeout to prevent hanging indefinitely
     let response: Response;
     try {
+      // Check if already aborted before making request
+      if (abortSignal?.aborted) {
+        throw new Error('Request was aborted');
+      }
+      
       response = await fetchWithTimeout(
         `${API_BASE_URL}/api/generate-image`,
         {
@@ -191,13 +224,14 @@ export const generateVisualAsset = async (
             outputFormat: "webp",
           }),
         },
-        IMAGE_GENERATION_TIMEOUT
+        IMAGE_GENERATION_TIMEOUT,
+        abortSignal
       );
     } catch (error: any) {
       // Handle network errors, timeouts, and aborted requests
-      if (error.name === 'AbortError' || error.message?.includes('aborted')) {
-        console.warn('[generateVisualAsset] Request was aborted (possibly due to HMR or navigation)');
-        throw new Error('Image generation request was cancelled. This may happen during page reloads in development.');
+      if (error.name === 'AbortError' || error.message?.includes('aborted') || abortSignal?.aborted) {
+        console.warn('[generateVisualAsset] Request was aborted');
+        throw new Error('Image generation request was cancelled');
       }
       if (error.message?.includes('timeout')) {
         console.error('[generateVisualAsset] Request timed out');
@@ -235,9 +269,14 @@ export const generateVisualAsset = async (
 
     console.log('[generateVisualAsset] Image generated, fetching from URL...');
 
+    // Check if aborted before fetching image
+    if (abortSignal?.aborted) {
+      throw new Error('Request was aborted');
+    }
+
     // Fetch the image from the URL and convert to data URL for compatibility
     // Use timeout for image fetch as well
-    const imageResponse = await fetchWithTimeout(imageUrl, {}, IMAGE_FETCH_TIMEOUT);
+    const imageResponse = await fetchWithTimeout(imageUrl, {}, IMAGE_FETCH_TIMEOUT, abortSignal);
     if (!imageResponse.ok) {
       throw new Error(`Failed to fetch generated image: ${imageResponse.statusText}`);
     }
