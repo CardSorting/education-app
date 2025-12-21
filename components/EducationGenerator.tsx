@@ -33,7 +33,7 @@ import {
   FileText, Image as ImageIcon, LayoutTemplate, ArrowRight, ArrowLeft, 
   CheckCircle2, Sparkles, Download, X, Upload, Palette, Library, 
   Lock, RefreshCw, ChevronRight, GraduationCap, Layers, Plus, Trash2, GripVertical, Beaker,
-  BookOpen, Info, FileJson, AlertCircle
+  BookOpen, Info, FileJson, AlertCircle, RotateCcw
 } from 'lucide-react';
 
 // Calculate content constraints once at module level for UI display
@@ -115,7 +115,7 @@ export const EducationGenerator: React.FC = () => {
     stateRef.current = state;
   }, [state]);
 
-  const { media, fileInputRef, handleFileChange, removeMedia, triggerUpload } = useMedia(true);
+  const { media, fileInputRef, handleFileChange, removeMedia, triggerUpload, clearMedia } = useMedia(true);
 
   useEffect(() => {
     setState(prev => ({ ...prev, images: media }));
@@ -897,6 +897,66 @@ export const EducationGenerator: React.FC = () => {
       setActiveModuleIndex(prev => prev + 1);
       setActiveSectionIndex(0);
     }
+  };
+
+  const handleResetApp = async () => {
+    if (!confirm('Are you sure you want to reset the app? This will clear all generated content and return to the beginning.')) {
+      return;
+    }
+
+    // Reset queue system
+    await sectionQueue.resetQueue();
+
+    // Reset all state to initial values
+    setState({
+      transcript: '',
+      images: [],
+      selectedStyleId: 'textbook',
+      isGeneratingPlan: false,
+      layout: null,
+      error: null,
+    });
+
+    // Reset form data to initial values
+    setFormData({
+      title: '',
+      subject: 'History',
+      audience: 'University Undergrad',
+      difficulty: 'Intermediate',
+      chapters: [
+        { title: 'Table of Contents', subsections: [{ title: 'Content', content: '' }] },
+        { title: 'Foundations & Theory', subsections: [{ title: 'Content', content: '' }] },
+        { title: 'Practical Applications', subsections: [{ title: 'Content', content: '' }] },
+        { title: 'Glossary', subsections: [{ title: 'Content', content: '' }] },
+        { title: 'Index', subsections: [{ title: 'Content', content: '' }] }
+      ],
+    });
+
+    // Reset step
+    setStep(1);
+
+    // Reset active module/section indices
+    setActiveModuleIndex(0);
+    setActiveSectionIndex(0);
+
+    // Reset export state
+    setIsExporting(false);
+    setExportProgress(null);
+    setExportStats(null);
+
+    // Reset import modal state
+    setIsImportModalOpen(false);
+    setJsonInput('');
+    setImportError(null);
+
+    // Reset generation state
+    setIsGeneratingSection(false);
+
+    // Clear completed sections ref
+    completedSectionsRef.current.clear();
+
+    // Clear media/images
+    clearMedia();
   };
 
   const handleExportPDF = async () => {
@@ -1811,6 +1871,13 @@ export const EducationGenerator: React.FC = () => {
                     className="w-full text-xs h-9"
                 >
                     Back to Blueprint
+                </Button>
+                <Button 
+                    variant="outline"
+                    onClick={handleResetApp}
+                    className="w-full text-xs h-9 text-red-600 border-red-300 hover:bg-red-50 hover:border-red-400"
+                >
+                    <RotateCcw className="w-3 h-3 mr-2" /> Reset App
                 </Button>
              </div>
           </div>

@@ -516,6 +516,32 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     completedSectionsRef.current.clear();
   }, []);
 
+  /**
+   * Reset the entire queue system - clears queues, completed sections, and active generations
+   * Useful for resetting the app state
+   */
+  const resetQueue = useCallback(async () => {
+    // Clear completed sections
+    completedSectionsRef.current.clear();
+    
+    // Clear active generations
+    activeGenerationsRef.current.clear();
+    
+    // Force shutdown queues to cancel any active tasks
+    const contentQueue = contentQueueRef.current;
+    const visualQueue = visualQueueRef.current;
+    
+    if (contentQueue) {
+      contentQueue.forceShutdown();
+    }
+    
+    if (visualQueue) {
+      visualQueue.forceShutdown();
+    }
+    
+    // Note: Queues will be recreated by useEffect when needed
+  }, []);
+
   // Memoize return value to prevent unnecessary re-renders
   return useMemo(() => ({
     queueSectionGeneration,
@@ -526,6 +552,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     markSectionCompleted,
     resetCompletedSection,
     clearCompletedSections,
+    resetQueue,
     isProcessing,
     isCompleted,
     getQueueStatus,
@@ -538,6 +565,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     markSectionCompleted,
     resetCompletedSection,
     clearCompletedSections,
+    resetQueue,
     isProcessing,
     isCompleted,
     getQueueStatus,
