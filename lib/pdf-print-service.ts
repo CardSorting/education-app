@@ -1718,16 +1718,22 @@ export class PrintPDFService {
                 img.loading = 'lazy';
               }
 
+              // Use named function expressions to avoid TDZ issues
+              // Both functions are declared before being used
+              const cleanup = () => {
+                checkImageComplete();
+              };
+
               const onLoad = () => {
                 img.removeEventListener('load', onLoad);
                 img.removeEventListener('error', onError);
-                checkImageComplete();
+                cleanup();
               };
 
               const onError = () => {
                 img.removeEventListener('load', onLoad);
                 img.removeEventListener('error', onError);
-                checkImageComplete();
+                cleanup();
               };
 
               img.addEventListener('load', onLoad, { once: true });
