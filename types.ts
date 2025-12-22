@@ -46,14 +46,8 @@ export interface BaseArtifact<TMeta> {
 export type EducationStyleId = 'textbook' | 'socratic' | 'case_study' | 'lab_manual' | 'visual_guide';
 
 export interface EducationContentBlock {
-  block_type: 'theory' | 'example' | 'diagram_desc' | 'historical_context' | 'code_snippet' | 'formula' | 'critical_thinking';
+  block_type: 'theory' | 'example' | 'diagram_desc' | 'historical_context' | 'code_snippet';
   content: string;
-}
-
-export interface EducationActivity {
-  activity_type: 'quiz' | 'discussion' | 'experiment' | 'coding_challenge' | 'essay_prompt';
-  instruction: string;
-  solution_key?: string;
 }
 
 export interface EducationSection {
@@ -61,7 +55,6 @@ export interface EducationSection {
   title: string;
   learning_goal: string;
   content_blocks: EducationContentBlock[];
-  activities: EducationActivity[];
   layout_description?: string; // For image generation
   figure_caption?: string;
   generatedImageUrl?: UrlString;

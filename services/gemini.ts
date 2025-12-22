@@ -6,10 +6,10 @@ import { AsyncQueue } from "../lib/queue";
 // Initialize a queue for image generation tasks to ensure sequential processing
 const imageQueue = new AsyncQueue(1);
 
-// Backend API endpoint for image generation (proxy to fal.ai)
+// Backend API endpoint for image generation
 // Defaults to Cloud Run URL in production, localhost for development
-const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 
-  ((import.meta as any).env?.MODE === 'production' 
+const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL ||
+  ((import.meta as any).env?.MODE === 'production'
     ? 'https://education-app-server-ko73eq7jya-uc.a.run.app'
     : 'http://localhost:3001');
 
@@ -19,7 +19,7 @@ const withRetry = async <T>(fn: () => Promise<T>, retries = 2, delay = 2000): Pr
     return await fn();
   } catch (error: any) {
     if (retries > 0) {
-      console.warn(`fal.ai API Request failed. Retrying in ${delay}ms...`, error.message);
+      console.warn(`API Request failed. Retrying in ${delay}ms...`, error.message);
       await new Promise(resolve => setTimeout(resolve, delay));
       return withRetry(fn, retries - 1, delay * 2);
     }
@@ -45,7 +45,7 @@ export const generateStructuredLayout = async <T>(
   // Log transcript length for debugging
   const transcriptLength = transcript.length;
   console.log(`[generateStructuredLayout] Processing transcript: ${transcriptLength.toLocaleString()} characters`);
-  
+
   if (transcriptLength > 100000) {
     console.warn(`[generateStructuredLayout] Very long transcript (${transcriptLength.toLocaleString()} chars). This may take longer to process.`);
   }
@@ -103,12 +103,12 @@ export const generateStructuredLayout = async <T>(
     }
 
     const data = await response.json();
-    
+
     if (!data.content) {
       console.error('[generateStructuredLayout] Response missing content:', JSON.stringify(data));
       throw new Error('No content returned from API');
     }
-    
+
     console.log('[generateStructuredLayout] Content generated successfully');
     return data.content as T;
   });
@@ -139,7 +139,7 @@ async function fetchWithTimeout(
       clearTimeout(timeoutId);
       throw new Error('Request was aborted');
     }
-    
+
     // Listen to external abort signal and abort our controller when it fires
     onAbort = () => {
       clearTimeout(timeoutId);
@@ -175,8 +175,8 @@ async function fetchWithTimeout(
 
 /**
  * GENERIC VISUAL ASSET GENERATOR
- * Handles image generation for educational content using fal.ai Nano Banana Pro.
- * Uses backend API proxy to avoid CORS issues.
+ * Handles image generation for educational content using Google GenAI.
+ * Uses backend API proxy to avoid CORS issues and secure API keys.
  */
 export const generateVisualAsset = async (
   prompt: string,
@@ -189,20 +189,9 @@ export const generateVisualAsset = async (
     // Combine specific prompt with style modifier
     const fullPrompt = styleModifier ? `${prompt}. ${styleModifier}` : prompt;
 
-    // Map aspect ratios to fal.ai format
-    const aspectRatioMap: Record<string, string> = {
-      '1:1': '1:1',
-      '3:4': '3:4',
-      '4:3': '4:3',
-      '16:9': '16:9',
-      '9:16': '9:16',
-    };
-
-    const falAspectRatio = aspectRatioMap[aspectRatio] || '1:1';
-
     console.log('[generateVisualAsset] Starting image generation request...');
 
-    // Call backend API to generate image using fal.ai nano-banana-pro
+    // Call backend API to generate image using Google GenAI
     // Use timeout to prevent hanging indefinitely
     let response: Response;
     try {
@@ -210,7 +199,7 @@ export const generateVisualAsset = async (
       if (abortSignal?.aborted) {
         throw new Error('Request was aborted');
       }
-      
+
       response = await fetchWithTimeout(
         `${API_BASE_URL}/api/generate-image`,
         {
@@ -220,7 +209,7 @@ export const generateVisualAsset = async (
           },
           body: JSON.stringify({
             prompt: fullPrompt,
-            aspectRatio: falAspectRatio,
+            aspectRatio: aspectRatio, // Pass directly to backend
             outputFormat: "webp",
           }),
         },
@@ -254,44 +243,43 @@ export const generateVisualAsset = async (
     }
 
     const data = await response.json();
-    
-    // Log the response for debugging
-    if (!data.imageUrl) {
-      console.error('[generateVisualAsset] Response missing imageUrl:', JSON.stringify(data));
-    }
-    
-    const imageUrl = data.imageUrl;
 
-    if (!imageUrl || typeof imageUrl !== 'string') {
-      console.error('[generateVisualAsset] Invalid imageUrl:', imageUrl, 'Type:', typeof imageUrl);
-      throw new Error(`No image URL returned from API. Response: ${JSON.stringify(data)}`);
+    // Check for inline base64 image (Google GenAI)
+    if (data.imageBase64) {
+      console.log('[generateVisualAsset] Image generated (inline base64)');
+      const mimeType = data.mimeType || 'image/png';
+      return `data:${mimeType};base64,${data.imageBase64}`;
     }
 
-    console.log('[generateVisualAsset] Image generated, fetching from URL...');
+    // Fallback for legacy or URL-based responses
+    if (data.imageUrl) {
+      const imageUrl = data.imageUrl;
+      console.log('[generateVisualAsset] Image generated, fetching from URL...');
 
-    // Check if aborted before fetching image
-    if (abortSignal?.aborted) {
-      throw new Error('Request was aborted');
+      // Check if aborted before fetching image
+      if (abortSignal?.aborted) {
+        throw new Error('Request was aborted');
+      }
+
+      // Fetch the image from the URL and convert to data URL for compatibility
+      const imageResponse = await fetchWithTimeout(imageUrl, {}, IMAGE_FETCH_TIMEOUT, abortSignal);
+      if (!imageResponse.ok) {
+        throw new Error(`Failed to fetch generated image: ${imageResponse.statusText}`);
+      }
+
+      const imageBlob = await imageResponse.blob();
+      const imageArrayBuffer = await imageBlob.arrayBuffer();
+      const imageBase64 = btoa(
+        String.fromCharCode(...new Uint8Array(imageArrayBuffer))
+      );
+
+      const mimeType = imageBlob.type || 'image/webp';
+      console.log('[generateVisualAsset] Image successfully converted to data URL');
+      return `data:${mimeType};base64,${imageBase64}`;
     }
 
-    // Fetch the image from the URL and convert to data URL for compatibility
-    // Use timeout for image fetch as well
-    const imageResponse = await fetchWithTimeout(imageUrl, {}, IMAGE_FETCH_TIMEOUT, abortSignal);
-    if (!imageResponse.ok) {
-      throw new Error(`Failed to fetch generated image: ${imageResponse.statusText}`);
-    }
-
-    const imageBlob = await imageResponse.blob();
-    const imageArrayBuffer = await imageBlob.arrayBuffer();
-    const imageBase64 = btoa(
-      String.fromCharCode(...new Uint8Array(imageArrayBuffer))
-    );
-
-    // Determine MIME type from blob or default to webp
-    const mimeType = imageBlob.type || 'image/webp';
-
-    console.log('[generateVisualAsset] Image successfully converted to data URL');
-    return `data:${mimeType};base64,${imageBase64}`;
+    console.error('[generateVisualAsset] Invalid response:', data);
+    throw new Error(`No image returned from API. Response: ${JSON.stringify(data)}`);
   }));
 };
 

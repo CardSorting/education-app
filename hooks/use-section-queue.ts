@@ -16,7 +16,6 @@ import type { SectionGenerationTask } from './use-section-queue.types';
 
 export interface SectionContentData {
   uniqueContentBlocks: any[];
-  activities: any[];
   visual_prompt: string;
   figure_caption: string;
   visualPrompt: string;
@@ -64,13 +63,13 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
 
   // Content generation queue - one at a time to prevent race conditions
   const contentQueueRef = useRef<InMemoryQueue<SectionGenerationTask> | null>(null);
-  
+
   // Visual generation queue - can run concurrently (2 at a time)
   const visualQueueRef = useRef<InMemoryQueue<VisualGenerationTask> | null>(null);
 
   // Track which sections are currently being processed (for fast lookups)
   const activeGenerationsRef = useRef<Set<string>>(new Set());
-  
+
   // Track completed sections to prevent duplicates
   const completedSectionsRef = useRef<Set<string>>(new Set());
 
@@ -83,7 +82,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     // Content generation queue - sequential processing (concurrency: 1)
     const contentHandler = async (task: SectionGenerationTask, taskId: string, signal?: AbortSignal) => {
       const { moduleIndex: mIdx, sectionIndex: sIdx, sectionKey } = task;
-      
+
       // Check if cancelled
       if (signal?.aborted) {
         throw new Error('Task cancelled');
@@ -99,22 +98,22 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         }
 
         const result = await contentHandlerRef.current(task);
-        
+
         // Check cancellation again after async operation
         if (signal?.aborted) {
           throw new Error('Task cancelled');
         }
 
         await onContentGenerated(mIdx, sIdx, result);
-        
+
         // Mark as completed
         completedSectionsRef.current.add(sectionKey);
         activeGenerationsRef.current.delete(sectionKey);
         onGenerationComplete?.(mIdx, sIdx);
-        
+
       } catch (error) {
         activeGenerationsRef.current.delete(sectionKey);
-        
+
         // Don't report cancellation as an error
         if (signal?.aborted || (error instanceof Error && error.message === 'Task cancelled')) {
           return; // Silently handle cancellation
@@ -175,7 +174,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         }
 
         const imageUrl = await visualHandlerRef.current(mIdx, sIdx, prompt, styleModifier, signal);
-        
+
         // Check cancellation again
         if (signal?.aborted) {
           return;
@@ -185,7 +184,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
       } catch (error) {
         // Visual failures are non-blocking, so we don't throw
         console.error(`[useSectionQueue] Visual generation failed for ${mIdx}-${sIdx}:`, error);
-        
+
         // Still notify error handler for visibility
         const err = error instanceof Error ? error : new Error(String(error));
         onError(mIdx, sIdx, err);
@@ -224,17 +223,17 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     let statusUpdateTimeout: ReturnType<typeof setTimeout> | null = null;
     const updateStatus = () => {
       if (!onStatusChange) return;
-      
+
       // Debounce status updates to avoid excessive re-renders
       // Update immediately for drain events, debounce others
       if (statusUpdateTimeout) {
         clearTimeout(statusUpdateTimeout);
       }
-      
+
       statusUpdateTimeout = setTimeout(() => {
         const contentStatus = contentQueueRef.current?.getStatus();
         const visualStatus = visualQueueRef.current?.getStatus();
-        
+
         if (contentStatus && visualStatus) {
           // Combine metrics for comprehensive view
           onStatusChange({
@@ -254,17 +253,17 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         statusUpdateTimeout = null;
       }, 100); // Debounce to 100ms
     };
-    
+
     // Immediate status update for critical events (drain)
     const updateStatusImmediate = () => {
       if (statusUpdateTimeout) {
         clearTimeout(statusUpdateTimeout);
         statusUpdateTimeout = null;
       }
-      
+
       const contentStatus = contentQueueRef.current?.getStatus();
       const visualStatus = visualQueueRef.current?.getStatus();
-      
+
       if (contentStatus && visualStatus && onStatusChange) {
         onStatusChange({
           queued: contentStatus.queued + visualStatus.queued,
@@ -289,7 +288,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         clearTimeout(statusUpdateTimeout);
         statusUpdateTimeout = null;
       }
-      
+
       // Save references and clear refs immediately to prevent new code from using shutting-down queues
       const oldContentQueue = contentQueueRef.current;
       const oldVisualQueue = visualQueueRef.current;
@@ -314,9 +313,9 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
    */
   const queueSectionGeneration = useCallback((mIdx: number, sIdx: number): boolean => {
     const sectionKey = `${mIdx}-${sIdx}`;
-    
+
     // Comprehensive validation checks with early returns
-    
+
     // Check if already completed
     if (completedSectionsRef.current.has(sectionKey)) {
       console.log(`[useSectionQueue] Section ${sectionKey} already completed, skipping`);
@@ -330,7 +329,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
     }
 
     // Check if already in queue (idempotency check)
-    if (contentQueueRef.current?.hasTask(task => 
+    if (contentQueueRef.current?.hasTask(task =>
       task.moduleIndex === mIdx && task.sectionIndex === sIdx
     )) {
       console.log(`[useSectionQueue] Section ${sectionKey} already queued, skipping`);
@@ -355,10 +354,10 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
         sectionIndex: sIdx,
         sectionKey
       });
-      
+
       // Enhanced logging with task ID for observability
       console.log(`[useSectionQueue] Queued section generation: ${sectionKey} (task: ${taskId})`);
-      
+
       // Update status if callback provided
       if (onStatusChange) {
         const status = contentQueueRef.current.getStatus();
@@ -379,17 +378,17 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
           });
         }
       }
-      
+
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       console.error(`[useSectionQueue] Failed to queue section ${sectionKey}:`, errorMessage);
-      
+
       // Emit error event if queue supports it
       if (contentQueueRef.current && 'emit' in contentQueueRef.current) {
         (contentQueueRef.current as any).emit('error', error);
       }
-      
+
       return false;
     }
   }, [onStatusChange]);
@@ -438,9 +437,9 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
    */
   const cancelSectionGeneration = useCallback((mIdx: number, sIdx: number): boolean => {
     const sectionKey = `${mIdx}-${sIdx}`;
-    
+
     // Try to find and cancel the task
-    const cancelled = contentQueueRef.current?.hasTask(task => 
+    const cancelled = contentQueueRef.current?.hasTask(task =>
       task.moduleIndex === mIdx && task.sectionIndex === sIdx
     );
 
@@ -449,7 +448,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
       const status = contentQueueRef.current.getStatus();
       // Note: We'd need to expose a method to cancel by predicate or store task IDs
       // For now, we'll use removeTask
-      contentQueueRef.current.removeTask(task => 
+      contentQueueRef.current.removeTask(task =>
         task.moduleIndex === mIdx && task.sectionIndex === sIdx
       );
       activeGenerationsRef.current.delete(sectionKey);
@@ -472,10 +471,10 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
    */
   const isProcessing = useCallback((mIdx: number, sIdx: number): boolean => {
     const sectionKey = `${mIdx}-${sIdx}`;
-    return activeGenerationsRef.current.has(sectionKey) || 
-           (contentQueueRef.current?.hasTask(task => 
-             task.moduleIndex === mIdx && task.sectionIndex === sIdx
-           ) ?? false);
+    return activeGenerationsRef.current.has(sectionKey) ||
+      (contentQueueRef.current?.hasTask(task =>
+        task.moduleIndex === mIdx && task.sectionIndex === sIdx
+      ) ?? false);
   }, []);
 
   /**
@@ -492,7 +491,7 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
   const getQueueStatus = useCallback((): { content: QueueStatus; visual: QueueStatus } | null => {
     const contentStatus = contentQueueRef.current?.getStatus();
     const visualStatus = visualQueueRef.current?.getStatus();
-    
+
     if (!contentStatus || !visualStatus) {
       return null;
     }
@@ -525,22 +524,22 @@ export function useSectionQueue(options: UseSectionQueueOptions) {
   const resetQueue = useCallback(async () => {
     // Clear completed sections
     completedSectionsRef.current.clear();
-    
+
     // Clear active generations
     activeGenerationsRef.current.clear();
-    
+
     // Force shutdown queues to cancel any active tasks
     const contentQueue = contentQueueRef.current;
     const visualQueue = visualQueueRef.current;
-    
+
     if (contentQueue) {
       contentQueue.forceShutdown();
     }
-    
+
     if (visualQueue) {
       visualQueue.forceShutdown();
     }
-    
+
     // Note: Queues will be recreated by useEffect when needed
   }, []);
 

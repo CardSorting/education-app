@@ -44,16 +44,12 @@ app.use((req, res, next) => {
   next();
 });
 
-// fal.ai Queue API configuration
-const FAL_QUEUE_BASE_URL = 'https://queue.fal.run';
-const FAL_MODEL_ID = 'fal-ai/nano-banana-pro';
-
 // Initialize Google GenAI client
 const MODEL_NAMES = {
   COMPLEX_TASK: 'gemini-3-pro-preview',
   IMAGE_EDITING: 'gemini-2.5-flash-image',
   IMAGE_ANALYSIS: 'gemini-3-pro-preview',
-  IMAGE_GENERATION: 'gemini-2.5-flash-image',
+  IMAGE_GENERATION: 'gemini-2.5-flash-image', // Updated to use the requested model
   IMAGE_GENERATION_PRO: 'gemini-3-pro-image-preview',
 };
 
@@ -77,16 +73,16 @@ function validatePrompt(prompt: string): { valid: boolean; error?: string } {
   if (!prompt || typeof prompt !== 'string') {
     return { valid: false, error: 'Prompt must be a non-empty string' };
   }
-  
+
   const trimmed = prompt.trim();
   if (trimmed.length < MIN_PROMPT_LENGTH) {
     return { valid: false, error: `Prompt must be at least ${MIN_PROMPT_LENGTH} characters` };
   }
-  
+
   if (trimmed.length > MAX_PROMPT_LENGTH) {
     return { valid: false, error: `Prompt must be no more than ${MAX_PROMPT_LENGTH} characters` };
   }
-  
+
   return { valid: true };
 }
 
@@ -98,36 +94,7 @@ function validateResolution(resolution: string): resolution is Resolution {
   return VALID_RESOLUTIONS.includes(resolution as Resolution);
 }
 
-function createInputParams(
-  prompt: string,
-  aspectRatio: string,
-  outputFormat: string
-) {
-  // Map aspect ratio to fal.ai nano-banana-pro format
-  const aspectRatioMap: Record<string, string> = {
-    '1:1': '1:1',
-    '3:4': '3:4',
-    '4:3': '4:3',
-    '16:9': '16:9',
-    '9:16': '9:16',
-  };
-  
-  // Map output format (nano-banana-pro supports jpeg, png, webp)
-  const formatMap: Record<string, string> = {
-    'png': 'png',
-    'webp': 'webp',
-    'jpg': 'jpeg',
-    'jpeg': 'jpeg',
-  };
-  
-  return {
-    prompt,
-    aspect_ratio: aspectRatioMap[aspectRatio] || '4:3',
-    output_format: formatMap[outputFormat?.toLowerCase()] || 'png',
-    num_images: 1,
-    resolution: '1K',
-  };
-}
+
 
 // Retry utility with exponential backoff
 async function withRetry<T>(
@@ -137,14 +104,14 @@ async function withRetry<T>(
   requestId: string = 'unknown'
 ): Promise<T> {
   let lastError: any;
-  
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (error: any) {
       lastError = error;
       const errorMessage = error?.message || String(error);
-      
+
       // Don't retry on certain errors
       if (
         errorMessage.includes('validation') ||
@@ -157,12 +124,12 @@ async function withRetry<T>(
       ) {
         throw error;
       }
-      
+
       // If this was the last attempt, throw the error
       if (attempt === maxRetries) {
         break;
       }
-      
+
       const retryDelay = delay * Math.pow(2, attempt);
       console.warn(
         `[${requestId}] Attempt ${attempt + 1}/${maxRetries + 1} failed: ${errorMessage}. Retrying in ${retryDelay}ms...`
@@ -170,7 +137,7 @@ async function withRetry<T>(
       await new Promise(resolve => setTimeout(resolve, retryDelay));
     }
   }
-  
+
   throw lastError;
 }
 
@@ -225,7 +192,7 @@ function findUrlInObject(obj: any, visited = new Set()): string | null {
         if (url) return url;
       }
     }
-    
+
     // Then check all other properties
     for (const key in obj) {
       if (!urlKeys.includes(key) && obj.hasOwnProperty(key)) {
@@ -267,150 +234,14 @@ function isRateLimitError(error: any): boolean {
   );
 }
 
-// fal.ai Queue API helper functions
-async function submitQueueRequest(input: any, requestId: string): Promise<{ request_id: string; response_url: string; status_url: string }> {
-  const falKey = process.env.FAL_KEY;
-  if (!falKey) {
-    throw new Error('FAL_KEY is not configured');
-  }
 
-  const response = await fetch(`${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}`, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Key ${falKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(input),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Failed to submit queue request: ${response.status} ${response.statusText} - ${errorText}`);
-  }
-
-  return await response.json();
-}
-
-async function getQueueStatus(requestId: string, falRequestId: string, withLogs: boolean = true): Promise<{ status: string; queue_position?: number; logs?: any[]; response_url: string }> {
-  const falKey = process.env.FAL_KEY;
-  if (!falKey) {
-    throw new Error('FAL_KEY is not configured');
-  }
-
-  const url = `${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}/requests/${falRequestId}/status${withLogs ? '?logs=1' : ''}`;
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'Authorization': `Key ${falKey}`,
-    },
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Failed to get queue status: ${response.status} ${response.statusText} - ${errorText}`);
-  }
-
-  return await response.json();
-}
-
-async function getQueueResponse(requestId: string, falRequestId: string): Promise<any> {
-  const falKey = process.env.FAL_KEY;
-  if (!falKey) {
-    throw new Error('FAL_KEY is not configured');
-  }
-
-  const url = `${FAL_QUEUE_BASE_URL}/${FAL_MODEL_ID}/requests/${falRequestId}`;
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'Authorization': `Key ${falKey}`,
-    },
-  });
-
-  if (response.status === 404) {
-    throw new Error('Request not found');
-  }
-
-  if (response.status === 400) {
-    throw new Error('Request has not been completed yet');
-  }
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Failed to get queue response: ${response.status} ${response.statusText} - ${errorText}`);
-  }
-
-  const data = await response.json();
-  return data.response || data;
-}
-
-async function pollQueueUntilComplete(
-  requestId: string,
-  falRequestId: string,
-  statusUrl: string,
-  maxWaitTime: number = MAX_WAIT_TIME
-): Promise<any> {
-  const startTime = Date.now();
-  let pollInterval = INITIAL_POLL_INTERVAL;
-  let lastStatus: string = 'IN_QUEUE';
-
-  while (Date.now() - startTime < maxWaitTime) {
-    try {
-      const status = await getQueueStatus(requestId, falRequestId, true);
-      lastStatus = status.status;
-
-      // Log queue position if in queue
-      if (status.status === 'IN_QUEUE' && status.queue_position !== undefined) {
-        console.log(`[${requestId}] Queue position: ${status.queue_position}`);
-      }
-
-      // Log progress logs if available
-      if (status.logs && Array.isArray(status.logs)) {
-        status.logs.forEach((log: any) => {
-          if (log.message) {
-            console.log(`[${requestId}] ${log.message}`);
-          }
-        });
-      }
-
-      // If completed, get the response
-      if (status.status === 'COMPLETED') {
-        console.log(`[${requestId}] Request completed, fetching response...`);
-        return await getQueueResponse(requestId, falRequestId);
-      }
-
-      // If in progress or in queue, wait and poll again
-      if (status.status === 'IN_PROGRESS' || status.status === 'IN_QUEUE') {
-        await new Promise(resolve => setTimeout(resolve, pollInterval));
-        // Exponential backoff with max limit
-        pollInterval = Math.min(pollInterval * POLL_BACKOFF_MULTIPLIER, MAX_POLL_INTERVAL);
-        continue;
-      }
-
-      // Unknown status, throw error
-      throw new Error(`Unexpected queue status: ${status.status}`);
-    } catch (error: any) {
-      // If it's a network error and we haven't exceeded max retries, retry
-      if (isNetworkError(error) && Date.now() - startTime < maxWaitTime - 10000) {
-        console.warn(`[${requestId}] Network error while polling, retrying...`);
-        await new Promise(resolve => setTimeout(resolve, pollInterval));
-        continue;
-      }
-      throw error;
-    }
-  }
-
-  throw new Error(`Queue polling timeout after ${maxWaitTime}ms. Last status: ${lastStatus}`);
-}
 
 // Health check endpoint
 app.get('/health', (req, res) => {
-  const hasFalKey = !!(process.env.FAL_KEY);
   const hasGeminiKey = !!(process.env.API_KEY || process.env.GEMINI_API_KEY);
-  res.json({ 
+  res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    falKeyConfigured: hasFalKey,
     geminiApiKeyConfigured: hasGeminiKey,
     uptime: process.uptime()
   });
@@ -420,7 +251,7 @@ app.get('/health', (req, res) => {
 app.post('/api/generate-content', async (req, res) => {
   const requestId = (req as any).requestId || 'unknown';
   const startTime = Date.now();
-  
+
   // Handle client disconnection
   let clientDisconnected = false;
   req.on('close', () => {
@@ -429,14 +260,14 @@ app.post('/api/generate-content', async (req, res) => {
       console.warn(`[${requestId}] Client disconnected before response`);
     }
   });
-  
+
   req.on('aborted', () => {
     if (!res.headersSent) {
       clientDisconnected = true;
       console.warn(`[${requestId}] Client aborted request`);
     }
   });
-  
+
   try {
     const { transcript, images, systemInstruction, schema, contextLabel, model } = req.body;
 
@@ -444,45 +275,45 @@ app.post('/api/generate-content', async (req, res) => {
     const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
     if (!apiKey) {
       console.error(`[${requestId}] Gemini API key not configured`);
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: 'Gemini API key is not configured',
-        requestId 
+        requestId
       });
     }
 
     // Validate required fields
     if (!transcript) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Transcript is required',
-        requestId 
+        requestId
       });
     }
 
     if (!systemInstruction) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'System instruction is required',
-        requestId 
+        requestId
       });
     }
 
     if (!schema) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Schema is required',
-        requestId 
+        requestId
       });
     }
 
     const transcriptLength = transcript.length;
     console.log(`[${requestId}] Starting content generation`);
     console.log(`[${requestId}] Transcript length: ${transcriptLength.toLocaleString()} characters`);
-    
+
     if (transcriptLength > 100000) {
       console.warn(`[${requestId}] Very long transcript (${transcriptLength.toLocaleString()} chars). This may take longer to process.`);
     }
 
     // Initialize Google GenAI
     const ai = new GoogleGenAI({ apiKey });
-    
+
     // Process images
     const imageParts: Part[] = (images || []).map((img: any) => ({
       inlineData: {
@@ -511,7 +342,7 @@ app.post('/api/generate-content', async (req, res) => {
 
     if (!response.text) {
       console.error(`[${requestId}] No text in response`);
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: 'Failed to generate content - no response text',
         requestId
       });
@@ -519,14 +350,14 @@ app.post('/api/generate-content', async (req, res) => {
 
     // Sanitize: Remove markdown code blocks if present
     const jsonString = response.text.replace(/```json\n?|```/g, '').trim();
-    
+
     let parsedContent;
     try {
       parsedContent = JSON.parse(jsonString);
     } catch (e) {
       console.error(`[${requestId}] JSON Parse Error:`, e);
       console.error(`[${requestId}] Response text (first 500 chars):`, jsonString.substring(0, 500));
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: 'Received malformed JSON from AI',
         requestId,
         details: e instanceof Error ? e.message : 'Unknown parse error'
@@ -535,13 +366,13 @@ app.post('/api/generate-content', async (req, res) => {
 
     const duration = Date.now() - startTime;
     console.log(`[${requestId}] Successfully generated content in ${duration}ms`);
-    
+
     // Try to send response even if client disconnected
     if (!res.headersSent) {
       if (clientDisconnected) {
         console.warn(`[${requestId}] Client was disconnected, but attempting to send response anyway`);
       }
-      res.json({ 
+      res.json({
         content: parsedContent,
         requestId,
         duration: `${duration}ms`
@@ -550,7 +381,7 @@ app.post('/api/generate-content', async (req, res) => {
   } catch (error: any) {
     const duration = Date.now() - startTime;
     const requestId = (req as any).requestId || 'unknown';
-    
+
     const errorDetails = {
       message: error?.message || 'Unknown error',
       stack: process.env.NODE_ENV === 'development' ? error?.stack : undefined,
@@ -558,18 +389,18 @@ app.post('/api/generate-content', async (req, res) => {
       code: error?.code,
       status: error?.status || error?.statusCode
     };
-    
+
     console.error(`[${requestId}] Content generation error after ${duration}ms:`, errorDetails);
-    
+
     // Don't send response if client already disconnected
     if (clientDisconnected || res.headersSent) {
       console.warn(`[${requestId}] Client disconnected or response already sent, skipping error response`);
       return;
     }
-    
+
     let statusCode = 500;
     let errorMessage = error?.message || 'Unknown error';
-    
+
     if (error?.message?.includes('API key') || error?.message?.includes('authentication')) {
       statusCode = 401;
       errorMessage = 'API authentication failed';
@@ -580,18 +411,18 @@ app.post('/api/generate-content', async (req, res) => {
       statusCode = 504;
       errorMessage = 'Request timed out. Please try again.';
     }
-    
+
     const response: any = {
       error: 'Failed to generate content',
       message: errorMessage,
       requestId,
       duration: `${duration}ms`
     };
-    
+
     if (process.env.NODE_ENV === 'development') {
       response.details = errorDetails;
     }
-    
+
     res.status(statusCode).json(response);
   }
 });
@@ -600,7 +431,7 @@ app.post('/api/generate-content', async (req, res) => {
 app.post('/api/generate-image', async (req, res) => {
   const requestId = (req as any).requestId || 'unknown';
   const startTime = Date.now();
-  
+
   // Handle client disconnection
   let clientDisconnected = false;
   req.on('close', () => {
@@ -609,7 +440,7 @@ app.post('/api/generate-image', async (req, res) => {
       console.warn(`[${requestId}] Client disconnected before response (likely due to HMR, navigation, or page reload)`);
     }
   });
-  
+
   // Also handle client abort
   req.on('aborted', () => {
     if (!res.headersSent) {
@@ -617,178 +448,96 @@ app.post('/api/generate-image', async (req, res) => {
       console.warn(`[${requestId}] Client aborted request`);
     }
   });
-  
+
   try {
     const { prompt, aspectRatio, outputFormat } = req.body;
 
     // Validate API key
-    if (!process.env.FAL_KEY) {
-      console.error(`[${requestId}] fal.ai API key not configured`);
-      return res.status(500).json({ 
-        error: 'fal.ai API key (FAL_KEY) is not configured',
-        requestId 
+    const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      console.error(`[${requestId}] Gemini API key not configured`);
+      return res.status(500).json({
+        error: 'Gemini API key is not configured',
+        requestId
       });
     }
 
     // Validate prompt
     if (!prompt) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Prompt is required',
-        requestId 
+        requestId
       });
     }
 
     const promptValidation = validatePrompt(prompt);
     if (!promptValidation.valid) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: promptValidation.error,
-        requestId 
+        requestId
       });
     }
 
     // Clean and prepare prompt
     const cleanedPrompt = cleanPrompt(prompt);
-    const input = createInputParams(
-      cleanedPrompt,
-      aspectRatio || '4:3',
-      outputFormat || 'png'
-    );
+    // Append extra instructions for aspect ratio if needed, though gemini-2.5 might mostly follow instructions
+    // For now we just pass the text as content.
+    console.log(`[${requestId}] Starting image generation with Google GenAI`);
+    console.log(`[${requestId}] Prompt length: ${cleanedPrompt.length}`);
 
-    console.log(`[${requestId}] Starting image generation`);
-    console.log(`[${requestId}] Prompt length: ${cleanedPrompt.length} chars (cleaned from ${prompt.length})`);
-    console.log(`[${requestId}] Params:`, input);
+    // Initialize Google GenAI
+    const ai = new GoogleGenAI({ apiKey });
 
-    // Generate image using fal.ai nano-banana-pro Queue API with retry logic
-    let result;
-    try {
-      result = await withRetry(
-        async () => {
-          // Step 1: Submit request to queue
-          console.log(`[${requestId}] Submitting request to fal.ai queue...`);
-          const queueResponse = await submitQueueRequest(input, requestId);
-          const falRequestId = queueResponse.request_id;
-          console.log(`[${requestId}] Request submitted, ID: ${falRequestId}`);
-
-          // Step 2: Poll queue until completed
-          const response = await pollQueueUntilComplete(
-            requestId,
-            falRequestId,
-            queueResponse.status_url,
-            MAX_WAIT_TIME
-          );
-
-          return { data: response };
-        },
-        MAX_RETRIES,
-        RETRY_DELAY,
-        requestId
-      );
-    } catch (createError: any) {
-      const errorMessage = createError?.message || 'Unknown error';
-      
-      if (isRateLimitError(createError)) {
-        console.error(`[${requestId}] Rate limit error:`, errorMessage);
-        return res.status(429).json({ 
-          error: 'Rate limit exceeded. Please try again later.',
-          requestId,
-          retryAfter: 60
-        });
-      }
-      
-      if (isNetworkError(createError)) {
-        console.error(`[${requestId}] Network error:`, errorMessage);
-        return res.status(503).json({ 
-          error: 'Network error. Please try again.',
-          requestId
-        });
-      }
-      
-      console.error(`[${requestId}] Failed to generate image:`, errorMessage);
-      throw createError;
+    // Handle aspect ratio by appending to prompt as a hint, since we are using content generation
+    let promptText = cleanedPrompt;
+    if (aspectRatio) {
+      promptText += `\nAspect ratio: ${aspectRatio}`;
     }
 
-    if (!result || !result.data) {
-      console.error(`[${requestId}] No output returned from fal.ai`);
-      return res.status(500).json({ 
-        error: 'No output was returned from fal.ai',
-        requestId
-      });
-    }
+    // Generate image using Google GenAI
+    const response = await ai.models.generateContent({
+      model: MODEL_NAMES.IMAGE_GENERATION,
+      contents: promptText,
+    });
 
-    // Extract image URL from fal.ai response
-    // fal.ai nano-banana-pro returns { images: [{ url: string, ... }], description: string }
-    let imageUrl: string | undefined;
-    
-    console.log(`[${requestId}] Extracting image URL. Result type: ${typeof result}`);
-    
-    const data = result.data;
-    
-    // Check for images array
-    if (data.images && Array.isArray(data.images) && data.images.length > 0) {
-      const firstImage = data.images[0];
-      if (firstImage.url && typeof firstImage.url === 'string' && isValidUrl(firstImage.url)) {
-        imageUrl = firstImage.url;
-      } else if (typeof firstImage === 'string' && isValidUrl(firstImage)) {
-        imageUrl = firstImage;
-      }
-    }
-    
-    // Fallback: try to find URL in the response object
-    if (!imageUrl) {
-      const foundUrl = findUrlInObject(data);
-      if (foundUrl) {
-        imageUrl = foundUrl;
-        console.log(`[${requestId}] Found URL using recursive search`);
-      }
-    }
+    let imageBase64: string | null = null;
+    let mimeType: string = 'image/png';
 
-    // Ensure imageUrl is a string
-    if (!imageUrl || typeof imageUrl !== 'string') {
-      console.error(`[${requestId}] Could not extract image URL from fal.ai response`);
-      console.error(`[${requestId}] Result type: ${typeof result}`);
-      if (result && typeof result === 'object' && result !== null) {
-        console.error(`[${requestId}] Result keys:`, Object.keys(result));
-        // Try to inspect the result more deeply
-        try {
-          const resultStr = JSON.stringify(result, null, 2);
-          console.error(`[${requestId}] Result stringified (first 2000 chars):`, resultStr.substring(0, 2000));
-        } catch (e) {
-          console.error(`[${requestId}] Could not stringify result:`, e);
+    // Extract image from response
+    if (response.candidates && response.candidates.length > 0) {
+      const candidate = response.candidates[0];
+      if (candidate.content && candidate.content.parts) {
+        for (const part of candidate.content.parts) {
+          if (part.inlineData && part.inlineData.data) {
+            imageBase64 = part.inlineData.data;
+            if (part.inlineData.mimeType) {
+              mimeType = part.inlineData.mimeType;
+            }
+            break;
+          }
         }
       }
-      return res.status(500).json({ 
-        error: 'Could not extract image URL from fal.ai response',
-        details: `Result type: ${typeof result}`,
-        requestId,
-        resultStructure: result && typeof result === 'object' && result !== null ? Object.keys(result) : 'N/A'
-      });
     }
-    
-    // Ensure imageUrl is a valid string before using substring
-    const urlString = String(imageUrl);
-    console.log(`[${requestId}] Extracted image URL: ${urlString.substring(0, Math.min(100, urlString.length))}...`);
 
-    // Validate URL format (use urlString to ensure it's a string)
-    if (!isValidUrl(urlString)) {
-      console.error(`[${requestId}] Invalid URL format: ${urlString}`);
-      return res.status(500).json({ 
-        error: 'Invalid image URL format returned from fal.ai',
-        requestId,
-        url: urlString.substring(0, Math.min(100, urlString.length))
+    if (!imageBase64) {
+      console.error(`[${requestId}] No image inlineData returned from Google GenAI`);
+      return res.status(500).json({
+        error: 'No image was generated',
+        requestId
       });
     }
 
     const duration = Date.now() - startTime;
-    console.log(`[${requestId}] Successfully generated image in ${duration}ms: ${urlString.substring(0, Math.min(100, urlString.length))}...`);
-    
+    console.log(`[${requestId}] Successfully generated image in ${duration}ms`);
+
     // Try to send response even if client disconnected (they might reconnect)
-    // Only skip if response was already sent
     if (!res.headersSent) {
       if (clientDisconnected) {
         console.warn(`[${requestId}] Client was disconnected, but attempting to send response anyway`);
       }
-      res.json({ 
-        imageUrl: urlString,
+      res.json({
+        imageBase64,
+        mimeType,
         requestId,
         duration: `${duration}ms`
       });
@@ -798,7 +547,7 @@ app.post('/api/generate-image', async (req, res) => {
   } catch (error: any) {
     const duration = Date.now() - startTime;
     const requestId = (req as any).requestId || 'unknown';
-    
+
     // Enhanced error logging
     const errorDetails = {
       message: error?.message || 'Unknown error',
@@ -807,13 +556,13 @@ app.post('/api/generate-image', async (req, res) => {
       code: error?.code,
       status: error?.status || error?.statusCode
     };
-    
+
     console.error(`[${requestId}] Error after ${duration}ms:`, errorDetails);
-    
+
     // Determine appropriate status code based on error type
     let statusCode = 500;
     let errorMessage = error?.message || 'Unknown error';
-    
+
     if (isRateLimitError(error)) {
       statusCode = 429;
       errorMessage = 'Rate limit exceeded. Please try again later.';
@@ -830,13 +579,13 @@ app.post('/api/generate-image', async (req, res) => {
     } else if (error?.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
       statusCode = error.statusCode;
     }
-    
+
     // Don't send response if client already disconnected
     if (clientDisconnected || res.headersSent) {
       console.warn(`[${requestId}] Client disconnected or response already sent, skipping error response`);
       return;
     }
-    
+
     // Don't expose internal error details in production
     const response: any = {
       error: 'Failed to generate image',
@@ -844,12 +593,12 @@ app.post('/api/generate-image', async (req, res) => {
       requestId,
       duration: `${duration}ms`
     };
-    
+
     // Include additional details in development
     if (process.env.NODE_ENV === 'development') {
       response.details = errorDetails;
     }
-    
+
     res.status(statusCode).json(response);
   }
 });

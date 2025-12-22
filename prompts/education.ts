@@ -114,7 +114,7 @@ export const SUBSECTION_ANALYSIS_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
-          title: { 
+          title: {
             type: Type.STRING,
             description: "A clear, descriptive title for this subsection (e.g., 'Introduction to Quantum Mechanics', 'Historical Context', 'Practical Applications')"
           },
@@ -148,8 +148,8 @@ export const SINGLE_SECTION_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
-          block_type: { type: Type.STRING, enum: ['theory', 'example', 'diagram_desc', 'historical_context', 'code_snippet', 'formula', 'critical_thinking'] },
-          content: { 
+          block_type: { type: Type.STRING, enum: ['theory', 'example', 'diagram_desc', 'historical_context', 'code_snippet'] },
+          content: {
             type: Type.STRING,
             description: "The content text. MUST use Markdown. Keep paragraphs short (max 4-5 sentences). Use Headers (###) to separate ideas within blocks."
           }
@@ -157,28 +157,16 @@ export const SINGLE_SECTION_SCHEMA = {
         required: ["block_type", "content"]
       }
     },
-    activities: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          activity_type: { type: Type.STRING, enum: ['quiz', 'discussion', 'experiment', 'coding_challenge', 'essay_prompt'] },
-          instruction: { type: Type.STRING },
-          solution_key: { type: Type.STRING }
-        },
-        required: ["activity_type", "instruction"]
-      }
-    },
     visual_prompt: {
-       type: Type.STRING,
-       description: "A detailed description of a specific scientific diagram, chart, or historical illustration that clarifies the text. Do NOT describe a full page of text."
+      type: Type.STRING,
+      description: "A detailed description of a specific scientific diagram, chart, or historical illustration that clarifies the text. Do NOT describe a full page of text."
     },
     figure_caption: {
       type: Type.STRING,
       description: "A caption for the generated figure (e.g., 'Figure 1: Diagram showing...')."
     }
   },
-  required: ["content_blocks", "activities", "visual_prompt", "figure_caption"]
+  required: ["content_blocks", "visual_prompt", "figure_caption"]
 };
 
 // --- SYSTEM PROMPTS ---
@@ -199,24 +187,24 @@ export const getEducationBlueprintSystemPrompt = (styleId: EducationStyleId): st
 };
 
 export const getSectionExpansionPrompt = (
-  styleId: EducationStyleId, 
+  styleId: EducationStyleId,
   context: string,
   constraints?: { maxCharacters: number; maxWords: number; maxContentBlocks: number; maxParagraphs: number }
 ): string => {
   const style = getEducationStyleById(styleId);
-  
-  const constraintInstructions = constraints 
+
+  const constraintInstructions = constraints
     ? [
-        `CRITICAL PAGE SIZE CONSTRAINTS:`,
-        `- Maximum total content: ${constraints.maxCharacters.toLocaleString()} characters (approximately ${constraints.maxWords.toLocaleString()} words)`,
-        `- Maximum content blocks: ${constraints.maxContentBlocks} blocks`,
-        `- Maximum paragraphs: ${constraints.maxParagraphs} paragraphs`,
-        `- IMPORTANT: All content MUST fit on a single page. If source material is too long, summarize and condense intelligently.`,
-        `- Prioritize clarity and completeness over verbosity. Use concise, well-structured explanations.`,
-        `- Each content block should be focused and concise (2-4 sentences per paragraph, max 3-4 paragraphs per block).`
-      ]
+      `CRITICAL PAGE SIZE CONSTRAINTS:`,
+      `- Maximum total content: ${constraints.maxCharacters.toLocaleString()} characters (approximately ${constraints.maxWords.toLocaleString()} words)`,
+      `- Maximum content blocks: ${constraints.maxContentBlocks} blocks`,
+      `- Maximum paragraphs: ${constraints.maxParagraphs} paragraphs`,
+      `- IMPORTANT: All content MUST fit on a single page. If source material is too long, summarize and condense intelligently.`,
+      `- Prioritize clarity and completeness over verbosity. Use concise, well-structured explanations.`,
+      `- Each content block should be focused and concise (2-4 sentences per paragraph, max 3-4 paragraphs per block).`
+    ]
     : [];
-  
+
   return buildSystemPrompt(
     "Academic Editor & Illustrator",
     [
