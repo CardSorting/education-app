@@ -46,7 +46,7 @@ export interface BaseArtifact<TMeta> {
 export type EducationStyleId = 'textbook' | 'socratic' | 'case_study' | 'lab_manual' | 'visual_guide';
 
 export interface EducationContentBlock {
-  block_type: 'theory' | 'example' | 'diagram_desc' | 'historical_context' | 'code_snippet';
+  block_type: 'theory' | 'example' | 'diagram_desc' | 'code_snippet';
   content: string;
 }
 

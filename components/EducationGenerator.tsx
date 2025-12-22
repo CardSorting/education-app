@@ -494,7 +494,7 @@ export const EducationGenerator: React.FC = () => {
         Source Material:
         ${sourceMaterial}
         
-        Break this chapter into 3-6 logical subsections. Each subsection should:
+        Break this chapter into 2-4 logical subsections. Consolidate related topics. Each subsection should:
         - Have a clear, descriptive title (e.g., "Introduction to X", "Historical Context", "Practical Applications")
         - Cover a distinct topic or concept that can be taught independently
         - Have a specific learning goal
@@ -1672,8 +1672,8 @@ export const EducationGenerator: React.FC = () => {
             key={style.id}
             onClick={() => setState(prev => ({ ...prev, selectedStyleId: style.id as EducationStyleId }))}
             className={`p-6 rounded-lg border-2 cursor-pointer transition-all hover:scale-[1.02] ${state.selectedStyleId === style.id
-                ? 'border-blue-500 bg-blue-50'
-                : 'border-gray-200 hover:border-gray-300'
+              ? 'border-blue-500 bg-blue-50'
+              : 'border-gray-200 hover:border-gray-300'
               }`}
           >
             <div className={`w-full h-24 mb-4 rounded-md ${style.visualPreviewColor} opacity-20`} />
@@ -1788,8 +1788,8 @@ export const EducationGenerator: React.FC = () => {
                         key={sIdx}
                         onClick={() => { setActiveModuleIndex(mIdx); setActiveSectionIndex(sIdx); }}
                         className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-all flex items-center justify-between group ${isActive
-                            ? 'bg-blue-600 text-white shadow-md'
-                            : 'hover:bg-gray-100 text-gray-600'
+                          ? 'bg-blue-600 text-white shadow-md'
+                          : 'hover:bg-gray-100 text-gray-600'
                           }`}
                       >
                         <span className="truncate font-serif">{section.title}</span>
@@ -1950,8 +1950,8 @@ export const EducationGenerator: React.FC = () => {
                 <div key={s.id} className="flex flex-col items-center bg-transparent group cursor-default">
                   <div
                     className={`w-12 h-12 rounded-2xl flex items-center justify-center border-2 transition-all duration-500 shadow-sm ${isActive ? 'bg-blue-600 border-blue-600 text-white scale-110 shadow-blue-200' :
-                        isCompleted ? 'bg-emerald-500 border-emerald-500 text-white' :
-                          'bg-white border-gray-200 text-gray-400'
+                      isCompleted ? 'bg-emerald-500 border-emerald-500 text-white' :
+                        'bg-white border-gray-200 text-gray-400'
                       }`}
                   >
                     {isCompleted ? <CheckCircle2 className="w-6 h-6" /> : <s.icon className="w-5 h-5" />}

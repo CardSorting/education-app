@@ -11,7 +11,7 @@ export const EDUCATION_STYLES: Record<EducationStyleId, PublicationStyle> = {
     name: 'Academic Textbook',
     description: 'Structured, authoritative, definition-focused. Classic university layout.',
     visualPreviewColor: 'bg-blue-100',
-    systemInstruction: `INSTRUCTIONAL VOICE: Formal, objective, comprehensive.\nSTRUCTURE: Definitions -> Explanations -> Examples.\nVISUALS: Clean diagrams, maps, charts.`,
+    systemInstruction: `INSTRUCTIONAL VOICE: Accessible, clear, explanatory. Avoid overly dense academic jargon.\nSTRUCTURE: Definitions -> Explanations -> Examples.\nVISUALS: Clean diagrams, maps, charts.`,
     imagePromptModifier: "Style: Educational diagram, clean vector lines, white background, textbook illustration, schematic, clear labels."
   },
   socratic: {
@@ -148,7 +148,7 @@ export const SINGLE_SECTION_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
-          block_type: { type: Type.STRING, enum: ['theory', 'example', 'diagram_desc', 'historical_context', 'code_snippet'] },
+          block_type: { type: Type.STRING, enum: ['theory', 'example', 'diagram_desc', 'code_snippet'] },
           content: {
             type: Type.STRING,
             description: "The content text. MUST use Markdown. Keep paragraphs short (max 4-5 sentences). Use Headers (###) to separate ideas within blocks."
@@ -211,7 +211,8 @@ export const getSectionExpansionPrompt = (
       "You are an 'Interpreter' for the learner. Your goal is to make dense source material accessible and engaging.",
       "FORMATTING IS CRITICAL: Do NOT output long walls of text. Break content into short paragraphs.",
       "STRUCTURE: Use Markdown headers (###), bold text (**bold**), and bullet lists (-) to structure the 'content'.",
-      "BLOCK VARIETY: Interleave 'theory' blocks with 'example' or 'historical_context' blocks to break up the visual flow.",
+      "CONSOLIDATION: Do NOT repeat information. If a concept is explained in 'theory', do NOT repeat it in 'example'.",
+      "BLOCK USAGE: Use 'example' ONLY if it provides distinct, necessary new understanding. Prefer fewer, richer blocks over many fragmented ones.",
       "VISUALIZATION: Create a 'visual_prompt' describing a specific diagram/chart that simplifies a concept from the text.",
       ...constraintInstructions
     ],
@@ -229,7 +230,8 @@ export const getSubsectionAnalysisPrompt = (styleId: EducationStyleId, chapterTi
       "Identify logical subsections or topics that naturally emerge from the content.",
       "Each subsection should be a coherent, teachable unit that can stand alone.",
       "Consider: natural topic breaks, concept groupings, chronological flow, or thematic organization.",
-      "Aim for 3-6 subsections per chapter, depending on content length and complexity."
+      "Aim for 2-4 subsections per chapter. Consolidate related topics into broader, comprehensive subsections rather than many small ones.",
+      "Avoid fragmentation: Ensure each subsection has enough substance to sustain a full lesson page."
     ],
     style,
     `CHAPTER: ${chapterTitle}\n\nSOURCE MATERIAL:\n${sourceMaterial}\n\nIdentify distinct subsections that would help learners progress through this chapter systematically.`

@@ -13,7 +13,6 @@ import {
   Code,
   Image as ImageIcon,
   Lightbulb,
-  History,
   ArrowRight,
   Info,
   Loader2
@@ -84,29 +83,7 @@ export const LessonRenderer: React.FC<LessonRendererProps> = ({ section, moduleT
           </div>
         );
 
-      case 'historical_context':
-        return (
-          <div
-            key={idx}
-            className={`break-inside-avoid rounded-xl bg-amber-50 border border-amber-100 overflow-hidden shadow-sm shrink-0 ${isPdfExport ? 'my-4' : 'my-8'}`}
-            data-block-type="historical_context"
-            data-block-index={idx}
-          >
-            <div className={`relative z-10 flex gap-5 ${isPdfExport ? 'p-4' : 'p-6'}`}>
-              <div className="shrink-0 mt-1">
-                <div className={`bg-amber-200 text-amber-800 rounded-lg ${isPdfExport ? 'p-1.5' : 'p-2'}`}>
-                  <History className={isPdfExport ? 'w-4 h-4' : 'w-5 h-5'} />
-                </div>
-              </div>
-              <div>
-                <h4 className="text-xs font-bold uppercase tracking-widest text-amber-800 mb-2">Historical Context</h4>
-                <div className={`text-amber-900/90 font-serif leading-relaxed italic ${isPdfExport ? 'text-sm' : 'text-[15px]'}`}>
-                  <ReactMarkdown components={MarkdownComponents}>{block.content}</ReactMarkdown>
-                </div>
-              </div>
-            </div>
-          </div>
-        );
+
 
       case 'code_snippet':
         return (
